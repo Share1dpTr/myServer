@@ -296,12 +296,13 @@ bool Protocol::ParseLoginStart(const std::vector<std::uint8_t>& a_Packet, std::s
 
 bool Protocol::SendLoginSuccess(const std::string& a_Username, const std::array<std::uint8_t, 16>& a_PlayerUUID) {
     std::vector<std::uint8_t> Payload;
+    std::uint32_t             LoginSuccessProfilePropertyCount = 0;
     Payload.reserve(a_Username.size() + a_PlayerUUID.size() + 8);
     AppendVarInt(Payload, ClientboundLoginSuccess);
     Payload.insert(Payload.end(), a_PlayerUUID.begin(), a_PlayerUUID.end());
     AppendVarInt(Payload, static_cast<std::uint32_t>(a_Username.size()));
     Payload.insert(Payload.end(), a_Username.begin(), a_Username.end());
-    AppendVarInt(Payload, 0);  // No profile properties in offline mode.
+    AppendVarInt(Payload, LoginSuccessProfilePropertyCount);  // No profile properties in offline mode.
     return SendPacket(Payload);
 }
 
@@ -351,22 +352,28 @@ bool Protocol::IsKnownPacksResponse(const std::vector<std::uint8_t>& a_Packet) {
     std::size_t   Offset    = 0;
     std::uint32_t PacketId  = 0;
     std::uint32_t PackCount = 0;
+
     return ReadVarInt(a_Packet, Offset, PacketId) && (PacketId == ServerboundSelectKnownPacks) && ReadVarInt(a_Packet, Offset, PackCount) &&
            (PackCount == 0) && (Offset == a_Packet.size());
 }
 
+//! 暂时不发送载荷
 bool Protocol::SendKnownPacks() {
     std::vector<std::uint8_t> Payload;
+    std::uint32_t             ServerKnownPackCount = 0;  // This server does not provide additional known data packs.
+
     AppendVarInt(Payload, ClientboundSelectKnownPacks);
-    AppendVarInt(Payload, 0);  // This server does not provide additional known data packs.
+    AppendVarInt(Payload, ServerKnownPackCount);
     return SendPacket(Payload);
 }
 
 bool Protocol::SendFeatureFlags() {
     static constexpr std::string_view VanillaFeature = "minecraft:vanilla";
     std::vector<std::uint8_t>         Payload;
+    std::uint32_t                     FeatureFlagCount = 1;
+
     AppendVarInt(Payload, ClientboundFeatureFlags);
-    AppendVarInt(Payload, 1);
+    AppendVarInt(Payload, FeatureFlagCount);
     AppendVarInt(Payload, static_cast<std::uint32_t>(VanillaFeature.size()));
     Payload.insert(Payload.end(), VanillaFeature.begin(), VanillaFeature.end());
     return SendPacket(Payload);
@@ -374,8 +381,10 @@ bool Protocol::SendFeatureFlags() {
 
 bool Protocol::SendTags() {
     std::vector<std::uint8_t> Payload;
+    std::uint32_t             TagRegistryCount = 0;
+
     AppendVarInt(Payload, ClientboundUpdateTags);
-    AppendVarInt(Payload, 0);  // No registries or tags are implemented yet.
+    AppendVarInt(Payload, TagRegistryCount);  // No registries or tags are implemented yet.
     return SendPacket(Payload);
 }
 
@@ -409,9 +418,11 @@ void Protocol::HandleConfiguration() {
 
     std::vector<std::uint8_t> Packet;
     bool                      ReceivedKnownPacksResponse = false;  // 是否收到客户端的已知资源包选择响应。
+
     while (ReadPacket(Packet)) {
         std::size_t   Offset   = 0;
         std::uint32_t PacketId = 0;
+
         if (!ReadVarInt(Packet, Offset, PacketId)) { return; }
 
         if (PacketId == ServerboundConfigurationSettings) {

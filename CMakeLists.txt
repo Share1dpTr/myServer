@@ -3,8 +3,25 @@ project(myServer LANGUAGES CXX)
 
 find_package(Threads REQUIRED)
 
-add_executable(myServer src/main.cpp)
+add_executable(myServer
+	src/main.cpp
+	src/Protocol.cpp
+	src/Server.cpp
+)
 target_compile_features(myServer PRIVATE cxx_std_20)
 target_link_libraries(myServer PRIVATE Threads::Threads)
 
 configure_file(favicon.png favicon.png COPYONLY)
+
+include(CTest)
+if(BUILD_TESTING)
+	find_package(Python3 COMPONENTS Interpreter REQUIRED)
+	add_test(
+		NAME ProtocolIntegrationTests
+		COMMAND
+			${Python3_EXECUTABLE}
+			${PROJECT_SOURCE_DIR}/tests/ProtocolIntegrationTests.py
+			$<TARGET_FILE:myServer>
+			${CMAKE_CURRENT_BINARY_DIR}
+	)
+endif()

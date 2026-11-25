@@ -6,14 +6,17 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
+
+class ConfigurationData;
 
 class Protocol {
    public:
     static constexpr std::uint32_t ProtocolVersion = 774;
 
-    Protocol(int a_Socket, std::string a_StatusResponse);
+    Protocol(int a_Socket, std::string a_StatusResponse, std::shared_ptr<const ConfigurationData> a_ConfigurationData);
     ~Protocol();
 
     Protocol(const Protocol&)            = delete;
@@ -59,14 +62,11 @@ class Protocol {
     // 处理客户端的配置请求和已知资源包选择。
     void HandleConfiguration();
     bool IsConfigurationSettings(const std::vector<std::uint8_t>& a_Packet);
-    bool IsKnownPacksResponse(const std::vector<std::uint8_t>& a_Packet);
-    bool SendKnownPacks();
-    bool SendFeatureFlags();
-    bool SendTags();
-    bool SendFinishConfiguration();
+    bool IsConfigurationBrandPayload(const std::vector<std::uint8_t>& a_Packet);
     bool IsFinishConfigurationAcknowledged(const std::vector<std::uint8_t>& a_Packet);
 
-    int         m_Socket;
-    State       m_State;
-    std::string m_StatusResponse;
+    int                                     m_Socket;
+    State                                   m_State;
+    std::string                             m_StatusResponse;
+    std::shared_ptr<const ConfigurationData> m_ConfigurationData;
 };

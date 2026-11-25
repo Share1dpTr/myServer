@@ -6,6 +6,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
@@ -23,6 +24,11 @@ def encode_varint(value):
         encoded.append(byte | (0x80 if value else 0))
         if not value:
             return bytes(encoded)
+
+
+def encode_string(value):
+    encoded = value.encode("utf-8")
+    return encode_varint(len(encoded)) + encoded
 
 
 def decode_varint(data, offset=0):
@@ -106,6 +112,52 @@ def make_configuration_settings():
     return frame(payload)
 
 
+def make_configuration_brand_payload(brand="vanilla"):
+    return frame(
+        b"\x02"
+        + encode_string("minecraft:brand")
+        + encode_string(brand)
+    )
+
+
+def make_known_pack_packet(packet_id, packs):
+    payload = bytearray(encode_varint(packet_id))
+    payload.extend(encode_varint(len(packs)))
+    for namespace, name, version in packs:
+        payload.extend(encode_string(namespace))
+        payload.extend(encode_string(name))
+        payload.extend(encode_string(version))
+    return bytes(payload)
+
+
+def create_test_snapshot(path):
+    feature_flags = b"\x0c\x01" + encode_string("minecraft:vanilla")
+    known_packs = make_known_pack_packet(
+        0x0E,
+        [("minecraft", "core", "1.21.11")],
+    )
+    registry_data_packets = [
+        b"\x07"
+        + encode_string(f"minecraft:test_registry_{index:02d}")
+        + encode_varint(1)
+        + encode_string(f"minecraft:test_entry_{index:02d}")
+        + b"\x00"
+        for index in range(23)
+    ]
+    packets = [feature_flags, known_packs, *registry_data_packets, b"\x0d\x00", b"\x03"]
+
+    snapshot = bytearray(b"MCFG")
+    snapshot.extend(struct.pack(">HI", 1, PROTOCOL_VERSION))
+    snapshot.extend(struct.pack(">I", len(packets)))
+    for packet in packets:
+        snapshot.extend(struct.pack(">I", len(packet)))
+        snapshot.extend(packet)
+
+    with open(path, "wb") as snapshot_file:
+        snapshot_file.write(snapshot)
+    return packets
+
+
 class ProtocolIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -115,8 +167,11 @@ class ProtocolIntegrationTests(unittest.TestCase):
             reservation.bind(("127.0.0.1", 0))
             cls.port = reservation.getsockname()[1]
 
+        cls.snapshot_directory = tempfile.TemporaryDirectory()
+        cls.snapshot_path = f"{cls.snapshot_directory.name}/configuration.snapshot"
+        cls.configuration_packets = create_test_snapshot(cls.snapshot_path)
         cls.server = subprocess.Popen(
-            [cls.executable, str(cls.port)],
+            [cls.executable, str(cls.port), cls.snapshot_path],
             cwd=cls.working_directory,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -137,6 +192,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
         except subprocess.TimeoutExpired:
             cls.server.kill()
             cls.server.communicate()
+        cls.snapshot_directory.cleanup()
 
     @classmethod
     def _wait_until_ready(cls):
@@ -164,6 +220,10 @@ class ProtocolIntegrationTests(unittest.TestCase):
         json_length, offset = decode_varint(response, offset)
         self.assertEqual(offset + json_length, len(response))
         return json.loads(response[offset:].decode("utf-8"))
+
+    def _read_configuration_start(self, connection):
+        self.assertEqual(read_packet(connection), self.configuration_packets[0])
+        self.assertEqual(read_packet(connection), self.configuration_packets[1])
 
     def test_status_response_includes_protocol_players_and_icon(self):
         with self._connect() as connection:
@@ -221,30 +281,19 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self.assertEqual(offset, len(response))
 
             connection.sendall(b"\x01\x03")
-            known_packs = read_packet(connection)
-            packet_id, offset = decode_varint(known_packs)
-            self.assertEqual(packet_id, 0x0E)
-            pack_count, offset = decode_varint(known_packs, offset)
-            self.assertEqual(pack_count, 0)
-            self.assertEqual(offset, len(known_packs))
-
+            self._read_configuration_start(connection)
+            known_pack_response = make_known_pack_packet(
+                0x07,
+                [("minecraft", "core", "1.21.11")],
+            )
+            connection.sendall(make_configuration_brand_payload())
             connection.sendall(make_configuration_settings())
-            connection.sendall(b"\x02\x07\x00")  # Select Known Packs response with no packs.
+            connection.sendall(frame(known_pack_response))
 
-            feature_flags = read_packet(connection)
-            packet_id, offset = decode_varint(feature_flags)
-            self.assertEqual(packet_id, 0x0C)
-            flag_count, offset = decode_varint(feature_flags, offset)
-            self.assertEqual(flag_count, 1)
-            flag_length, offset = decode_varint(feature_flags, offset)
-            self.assertEqual(feature_flags[offset : offset + flag_length], b"minecraft:vanilla")
-            self.assertEqual(offset + flag_length, len(feature_flags))
-
-            tags = read_packet(connection)
-            self.assertEqual(tags, b"\x0D\x00")
-
-            finish_configuration = read_packet(connection)
-            self.assertEqual(finish_configuration, b"\x03")
+            for expected_packet in self.configuration_packets[2:-2]:
+                self.assertEqual(read_packet(connection), expected_packet)
+            self.assertEqual(read_packet(connection), self.configuration_packets[-2])
+            self.assertEqual(read_packet(connection), self.configuration_packets[-1])
             connection.sendall(b"\x01\x03")  # Finish Configuration acknowledgment.
             self.assertEqual(connection.recv(1), b"")
 
@@ -266,7 +315,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
             connection.sendall(frame(login_start))
             read_packet(connection)  # Login Success.
             connection.sendall(b"\x01\x03")  # Login Acknowledged.
-            self.assertEqual(read_packet(connection), b"\x0E\x00")
+            self._read_configuration_start(connection)
             connection.sendall(frame(unknown_pack))
 
             try:
@@ -283,7 +332,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
             connection.sendall(frame(login_start))
             read_packet(connection)  # Login Success.
             connection.sendall(b"\x01\x03")  # Login Acknowledged.
-            self.assertEqual(read_packet(connection), b"\x0E\x00")
+            self._read_configuration_start(connection)
             connection.sendall(b"\x01\x00")  # Settings packet is missing all fields.
 
             try:
@@ -304,6 +353,25 @@ class ProtocolIntegrationTests(unittest.TestCase):
             connection.sendall(make_handshake(self.port, next_state=2))
             connection.sendall(frame(login_start))
             self.assertEqual(connection.recv(1), b"")
+
+    def test_server_rejects_malformed_configuration_snapshot(self):
+        invalid_snapshot = f"{self.snapshot_directory.name}/invalid.snapshot"
+        with open(invalid_snapshot, "wb") as snapshot_file:
+            snapshot_file.write(b"not a configuration snapshot")
+
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        result = subprocess.run(
+            [self.executable, str(port), invalid_snapshot],
+            cwd=self.working_directory,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Configuration snapshot", result.stderr)
 
 
 if __name__ == "__main__":

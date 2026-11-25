@@ -5,11 +5,14 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
+
+class ConfigurationData;
 
 class Server {
    public:
-    explicit Server(std::uint16_t a_Port);
+    explicit Server(std::uint16_t a_Port, std::string a_ConfigurationSnapshotPath);
     ~Server();
 
     Server(const Server&)            = delete;
@@ -34,4 +37,5 @@ class Server {
     std::uint16_t m_Port;
     int           m_Listener;
     std::string   m_StatusResponse;
+    std::string   m_ConfigurationSnapshotPath;
 };

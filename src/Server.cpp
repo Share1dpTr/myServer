@@ -4,6 +4,7 @@
 
 #include "Server.h"
 
+#include "ConfigurationData.h"
 #include "Protocol.h"
 
 #include <arpa/inet.h>
@@ -54,7 +55,8 @@ std::string EncodeBase64(const std::vector<std::uint8_t>& a_Data) {
 
 }  // namespace
 
-Server::Server(std::uint16_t a_Port) : m_Port(a_Port), m_Listener(-1) {}
+Server::Server(std::uint16_t a_Port, std::string a_ConfigurationSnapshotPath)
+    : m_Port(a_Port), m_Listener(-1), m_ConfigurationSnapshotPath(std::move(a_ConfigurationSnapshotPath)) {}
 
 Server::~Server() {
     if (m_Listener >= 0) { close(m_Listener); }
@@ -107,11 +109,18 @@ bool Server::StartListening() {
 int Server::Run() {
     if (!LoadStatusResponse(m_StatusResponse)) { return 1; }
 
+    auto        Configuration = std::make_shared<ConfigurationData>();
+    std::string ConfigurationError;
+    if (!Configuration->LoadFromFile(m_ConfigurationSnapshotPath, ConfigurationError)) {
+        std::cerr << ConfigurationError << '\n';
+        return 1;
+    }
+
     // 忽略 SIGPIPE 信号，以防止在客户端断开连接时导致服务器崩溃。
     std::signal(SIGPIPE, SIG_IGN);
     if (!StartListening()) { return 1; }
 
-    std::cout << ServerVersionName << " status server listening on port " << m_Port << '\n';
+    std::cout << ServerVersionName << " listening on port " << m_Port << '\n';
     while (true) {
         const int ClientSocket = accept(m_Listener, nullptr, nullptr);
         if (ClientSocket < 0) {
@@ -122,8 +131,8 @@ int Server::Run() {
         }
 
         try {
-            std::thread([ClientSocket, StatusResponse = m_StatusResponse]() mutable {
-                Protocol protocol(ClientSocket, std::move(StatusResponse));
+            std::thread([ClientSocket, StatusResponse = m_StatusResponse, Configuration]() mutable {
+                Protocol protocol(ClientSocket, std::move(StatusResponse), Configuration);
                 protocol.Handle();
             }).detach();
         } catch (const std::system_error& Error) {

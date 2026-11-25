@@ -4,6 +4,8 @@
 
 #include "Protocol.h"
 
+#include "ConfigurationData.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
@@ -24,6 +26,7 @@ constexpr std::uint32_t MaxPacketSize          = 1024 * 1024;
 constexpr std::size_t   MaxServerAddressLength = 255;
 constexpr std::size_t   MaxUsernameLength      = 16;
 constexpr std::size_t   MaxLocaleLength        = 16;
+constexpr std::size_t   MaxBrandNameLength     = 64;
 
 constexpr std::uint32_t ServerboundLoginStart        = 0x00;
 constexpr std::uint32_t ServerboundLoginAcknowledged = 0x03;
@@ -36,14 +39,10 @@ constexpr std::uint32_t ClientboundStatusResponse = 0x00;
 constexpr std::uint32_t ClientboundPong           = 0x01;
 constexpr std::uint32_t ClientboundLoginSuccess   = 0x02;
 
-constexpr std::uint32_t ServerboundConfigurationSettings = 0x00;  // 客户端向服务器发送配置设置数据包
-constexpr std::uint32_t ServerboundSelectKnownPacks      = 0x07;  // 客户端向服务器发送已知资源包选择数据包
-constexpr std::uint32_t ServerboundFinishConfiguration   = 0x03;  // 客户端向服务器发送配置完成数据包
-
-constexpr std::uint32_t ClientboundFinishConfiguration = 0x03;  // 服务器向客户端发送配置完成数据包
-constexpr std::uint32_t ClientboundFeatureFlags        = 0x0c;  // 服务器向客户端发送特性标志数据包
-constexpr std::uint32_t ClientboundUpdateTags          = 0x0d;  // 服务器向客户端发送标签更新数据包
-constexpr std::uint32_t ClientboundSelectKnownPacks    = 0x0e;  // 服务器向客户端发送已知资源包选择数据包
+constexpr std::uint32_t ServerboundConfigurationSettings      = 0x00;  // 客户端向服务器发送配置设置数据包
+constexpr std::uint32_t ServerboundConfigurationCustomPayload = 0x02;
+constexpr std::uint32_t ServerboundSelectKnownPacks           = 0x07;  // 客户端向服务器发送已知资源包选择数据包
+constexpr std::uint32_t ServerboundFinishConfiguration        = 0x03;  // 客户端向服务器发送配置完成数据包
 
 /**
  * @brief 从字节流中读取一个 VarInt 值。
@@ -158,8 +157,11 @@ bool IsValidUsername(std::string_view a_Username) {
 
 }  // namespace
 
-Protocol::Protocol(int a_Socket, std::string a_StatusResponse)
-    : m_Socket(a_Socket), m_State(State::Handshaking), m_StatusResponse(std::move(a_StatusResponse)) {}
+Protocol::Protocol(int a_Socket, std::string a_StatusResponse, std::shared_ptr<const ConfigurationData> a_ConfigurationData)
+    : m_Socket(a_Socket),
+      m_State(State::Handshaking),
+      m_StatusResponse(std::move(a_StatusResponse)),
+      m_ConfigurationData(std::move(a_ConfigurationData)) {}
 
 Protocol::~Protocol() {
     if (m_Socket >= 0) { close(m_Socket); }
@@ -348,50 +350,22 @@ bool Protocol::IsConfigurationSettings(const std::vector<std::uint8_t>& a_Packet
     return (ChatMode <= 2) && (MainHand <= 1) && (ParticleStatus <= 2) && (Offset == a_Packet.size());
 }
 
-bool Protocol::IsKnownPacksResponse(const std::vector<std::uint8_t>& a_Packet) {
-    std::size_t   Offset    = 0;
-    std::uint32_t PacketId  = 0;
-    std::uint32_t PackCount = 0;
+bool Protocol::IsConfigurationBrandPayload(const std::vector<std::uint8_t>& a_Packet) {
+    static constexpr std::string_view BrandChannel = "minecraft:brand";
 
-    return ReadVarInt(a_Packet, Offset, PacketId) && (PacketId == ServerboundSelectKnownPacks) && ReadVarInt(a_Packet, Offset, PackCount) &&
-           (PackCount == 0) && (Offset == a_Packet.size());
-}
+    std::size_t   Offset        = 0;
+    std::uint32_t PacketId      = 0;
+    std::uint32_t ChannelLength = 0;
+    if (!ReadVarInt(a_Packet, Offset, PacketId) || (PacketId != ServerboundConfigurationCustomPayload) ||
+        !ReadVarInt(a_Packet, Offset, ChannelLength) || (ChannelLength != BrandChannel.size()) || (ChannelLength > a_Packet.size() - Offset)) {
+        return false;
+    }
 
-//! 暂时不发送载荷
-bool Protocol::SendKnownPacks() {
-    std::vector<std::uint8_t> Payload;
-    std::uint32_t             ServerKnownPackCount = 0;  // This server does not provide additional known data packs.
+    const auto ChannelBegin = a_Packet.begin() + static_cast<std::ptrdiff_t>(Offset);
+    if (!std::equal(BrandChannel.begin(), BrandChannel.end(), ChannelBegin)) { return false; }
+    Offset += ChannelLength;
 
-    AppendVarInt(Payload, ClientboundSelectKnownPacks);
-    AppendVarInt(Payload, ServerKnownPackCount);
-    return SendPacket(Payload);
-}
-
-bool Protocol::SendFeatureFlags() {
-    static constexpr std::string_view VanillaFeature = "minecraft:vanilla";
-    std::vector<std::uint8_t>         Payload;
-    std::uint32_t                     FeatureFlagCount = 1;
-
-    AppendVarInt(Payload, ClientboundFeatureFlags);
-    AppendVarInt(Payload, FeatureFlagCount);
-    AppendVarInt(Payload, static_cast<std::uint32_t>(VanillaFeature.size()));
-    Payload.insert(Payload.end(), VanillaFeature.begin(), VanillaFeature.end());
-    return SendPacket(Payload);
-}
-
-bool Protocol::SendTags() {
-    std::vector<std::uint8_t> Payload;
-    std::uint32_t             TagRegistryCount = 0;
-
-    AppendVarInt(Payload, ClientboundUpdateTags);
-    AppendVarInt(Payload, TagRegistryCount);  // No registries or tags are implemented yet.
-    return SendPacket(Payload);
-}
-
-bool Protocol::SendFinishConfiguration() {
-    std::vector<std::uint8_t> Payload;
-    AppendVarInt(Payload, ClientboundFinishConfiguration);
-    return SendPacket(Payload);
+    return ReadString(a_Packet, Offset, MaxBrandNameLength) && (Offset == a_Packet.size());
 }
 
 bool Protocol::IsFinishConfigurationAcknowledged(const std::vector<std::uint8_t>& a_Packet) {
@@ -414,7 +388,10 @@ void Protocol::HandleLogin() {
 }
 
 void Protocol::HandleConfiguration() {
-    if (!SendKnownPacks()) { return; }
+    if (m_ConfigurationData == nullptr || !SendPacket(m_ConfigurationData->GetFeatureFlagsPacket()) ||
+        !SendPacket(m_ConfigurationData->GetSelectKnownPacksPacket())) {
+        return;
+    }
 
     std::vector<std::uint8_t> Packet;
     bool                      ReceivedKnownPacksResponse = false;  // 是否收到客户端的已知资源包选择响应。
@@ -427,8 +404,16 @@ void Protocol::HandleConfiguration() {
 
         if (PacketId == ServerboundConfigurationSettings) {
             if (!IsConfigurationSettings(Packet)) { return; }
+        } else if (PacketId == ServerboundConfigurationCustomPayload) {
+            if (!IsConfigurationBrandPayload(Packet)) {
+                std::cerr << "Client sent an invalid Configuration brand payload.\n";
+                return;
+            }
         } else if (PacketId == ServerboundSelectKnownPacks) {
-            if (!IsKnownPacksResponse(Packet)) { return; }
+            if (!m_ConfigurationData->IsKnownPacksResponse(Packet)) {
+                std::cerr << "Client sent an invalid Select Known Packs response.\n";
+                return;
+            }
             ReceivedKnownPacksResponse = true;
             break;
         } else {
@@ -436,7 +421,11 @@ void Protocol::HandleConfiguration() {
         }
     }
 
-    if (!ReceivedKnownPacksResponse || !SendFeatureFlags() || !SendTags() || !SendFinishConfiguration()) { return; }
+    if (!ReceivedKnownPacksResponse) { return; }
+    for (const auto& RegistryPacket : m_ConfigurationData->GetRegistryDataPackets()) {
+        if (!SendPacket(RegistryPacket)) { return; }
+    }
+    if (!SendPacket(m_ConfigurationData->GetTagsPacket()) || !SendPacket(m_ConfigurationData->GetFinishConfigurationPacket())) { return; }
 
     if (!ReadPacket(Packet) || !IsFinishConfigurationAcknowledged(Packet)) { return; }
 
@@ -460,8 +449,11 @@ void Protocol::Handle() {
     if (m_State == State::Status) {
         HandleStatus();
     } else if (m_State == State::Login) {
-        if (ClientProtocol == ProtocolVersion) { HandleLogin(); }
+        if (ClientProtocol != ProtocolVersion) { return; }
+        HandleLogin();
+        if (m_State == State::Configuration) { HandleConfiguration(); }
     } else if (m_State == State::Configuration) {
+        //! 此阶段暂时不做登录验证，所以直接构造Configuration包可以跳过登录验证
         HandleConfiguration();
     }
 

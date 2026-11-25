@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cstdint>
 #include <iostream>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -28,18 +29,23 @@ bool ParsePort(const char* a_Text, std::uint16_t& a_Port) {
 
 }  // namespace
 
+/**
+ * @brief 参数使用 [端口号(默认25565)] [快照映射表]
+ *
+ */
 int main(int a_Argc, char** a_Argv) {
-    if (a_Argc > 2) {
-        std::cerr << "Usage: " << a_Argv[0] << " [port]\n";
+    if (a_Argc > 3) {
+        std::cerr << "Usage: " << a_Argv[0] << " [port] [configuration-snapshot]\n";
         return 1;
     }
 
     std::uint16_t Port = 25565;
-    if ((a_Argc == 2) && !ParsePort(a_Argv[1], Port)) {
+    if ((a_Argc >= 2) && !ParsePort(a_Argv[1], Port)) {
         std::cerr << "Port must be an integer from 1 to 65535.\n";
         return 1;
     }
 
-    Server Server(Port);
+    const std::string ConfigurationSnapshot = (a_Argc == 3) ? a_Argv[2] : "data/registry-774.snapshot";
+    Server            Server(Port, ConfigurationSnapshot);
     return Server.Run();
 }

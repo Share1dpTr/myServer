@@ -5,6 +5,7 @@ find_package(Threads REQUIRED)
 
 add_executable(myServer
 	src/main.cpp
+	src/ConfigurationData.cpp
 	src/Protocol.cpp
 	src/Server.cpp
 )
@@ -12,6 +13,10 @@ target_compile_features(myServer PRIVATE cxx_std_20)
 target_link_libraries(myServer PRIVATE Threads::Threads)
 
 configure_file(favicon.png favicon.png COPYONLY)
+if(EXISTS "${PROJECT_SOURCE_DIR}/data/registry-774.snapshot")
+	file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/data")
+	configure_file(data/registry-774.snapshot data/registry-774.snapshot COPYONLY)
+endif()
 
 include(CTest)
 if(BUILD_TESTING)

@@ -1,32 +1,104 @@
-# Minimal Minecraft Status Server
+# Minimal Minecraft Java Server
 
 A small, standalone TCP server that implements the Minecraft Java Edition
-server-list status exchange and the initial offline-mode login handshake. It
-reports Minecraft 1.21.11 (protocol 774), zero online players, and the included
-server icon. Login does not authenticate players and echoes the UUID supplied
-by the client. The Configuration exchange negotiates no known packs, enables
-the vanilla feature flag, sends an empty tags list, and completes the finish
-acknowledgment. Registry data and gameplay are not implemented, so clients
-cannot enter a world yet.
+server-list status exchange, offline-mode login, and the protocol-774
+Configuration state. It reports Minecraft 1.21.11, zero online players, and
+the included server icon. Login does not authenticate players and echoes the
+UUID supplied by the client.
+
+Configuration packets are loaded from a snapshot extracted from a local
+vanilla 1.21.11 server capture. The snapshot contains Feature Flags, the
+`minecraft:core` Known Pack, all Registry Data packets, Tags, and
+Finish Configuration. The capture and extracted snapshot are local inputs and
+are ignored by Git. Play-state world and gameplay packets are not implemented.
 
 ## Build and run
+
+Generate the configuration snapshot from the vanilla server capture first:
+
+```sh
+python3 tools/ExtractConfigurationSnapshot.py \
+  registry-1.21.11.pcap data/registry-774.snapshot --port 25565
+```
+
+Then build and run the server:
 
 ```sh
 cmake -S . -B build
 cmake --build build
-cd build
-./myServer
+./build/myServer 25565
 ```
 
-The server listens on port `25565` by default. A different port can be passed
-as the only argument, for example `./myServer 25566`. Keep `favicon.png` in the
-working directory; CMake copies it into the build directory.
+The default port is `25565`; use a different port if the vanilla server is
+still running. The configuration snapshot path defaults to
+`data/registry-774.snapshot` relative to the working directory. To use another
+path, pass it after the port:
+
+```sh
+./build/myServer 25565 /home/sharptr/myServer/data/registry-774.snapshot
+```
+
+For a live connection test, first start the server, then start the capture helper
+before connecting a client:
+
+```sh
+sudo python3 tools/CaptureMinecraftConnection.py --interface lo --port 25565
+```
+
+Run this in a terminal where `sudo` can prompt for authentication. Use
+`sudo -A` only if `SUDO_ASKPASS` points to an installed askpass helper; otherwise
+sudo reports that no askpass program is specified.
+
+It captures for 60 seconds by default, then prints decoded packets in capture
+timestamp order within each connection; connections are reported separately.
+Each packet includes a UTC timestamp for when the complete Minecraft frame was
+captured. It also saves the same report beside the pcap
+using the same filename with a `.txt` extension. The report extracts readable
+fields from known packets, including the handshake address, status JSON and
+Ping/Pong values, login name/UUID and profile-property names, all Client
+Information settings, custom-payload channel/brand, feature flags, Known Packs,
+and registry names/counts; complex binary data is represented by a short hex
+preview. Press `Ctrl+C` to stop early; use `--duration 0` to keep capturing
+until interrupted.
+The pcap is saved under `build/` by default. On Linux, capturing may require
+tcpdump permissions. Use only on connections you are authorized to inspect.
+This helper is intended for the server's unencrypted, uncompressed protocol-774
+test traffic; it cannot decode post-login encryption or packet compression.
+
+If the Minecraft client runs outside the server VM, do not capture on `lo`.
+Inside the VM, list its network interfaces and IPv4 addresses:
+
+```sh
+ip -br addr
+```
+
+Choose the VM's network-facing interface (often `ens33` or `eth0`) and capture
+on it, replacing the example interface with the actual name:
+
+```sh
+sudo python3 tools/CaptureMinecraftConnection.py \
+  --interface ens33 --port 25565 --duration 0
+```
+
+While capture is running, connect the client to the VM's IPv4 address on port
+`25565`. A client on the VMware host can usually connect to the guest's NAT
+address. For a client on another LAN device, use bridged networking or configure
+VMware NAT port forwarding; also allow TCP port `25565` through the guest
+firewall if needed.
+
+CMake copies the favicon and, when present during configuration, the local
+snapshot into the build directory.
 
 ## Source layout
 
 - `src/main.cpp` handles command-line arguments.
+- `src/ConfigurationData.cpp` loads and validates the configuration snapshot.
 - `src/Server.cpp` owns the listening socket and status response.
 - `src/Protocol.cpp` handles each client's packet framing and protocol states.
+- `tools/ExtractConfigurationSnapshot.py` extracts Configuration packets from
+  an uncompressed vanilla TCP capture using `tcpdump`.
+- `tools/CaptureMinecraftConnection.py` captures a live local connection and
+  summarizes Minecraft packet IDs using the existing capture parser.
 - `tests/ProtocolIntegrationTests.py` exercises the server over TCP.
 
 ## Run the protocol tests
@@ -36,3 +108,8 @@ Python 3 is required for the TCP integration test:
 ```sh
 ctest --test-dir build --output-on-failure
 ```
+
+The automated integration test uses a small synthetic snapshot to verify
+packet order, Known Packs selection, Registry Data forwarding, Tags, and the
+Finish Configuration acknowledgment. It does not replace a real-client test
+against the full local snapshot.

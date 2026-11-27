@@ -3,8 +3,10 @@
 """Capture and summarize an unencrypted Minecraft Java connection with tcpdump."""
 
 import argparse
+import json
 import os
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -35,6 +37,27 @@ CONFIGURATION_NAMES = {
         0x0C: "Feature Flags",
         0x0D: "Update Tags",
         0x0E: "Select Known Packs",
+    },
+}
+PLAY_NAMES = {
+    "client": {
+        0x00: "Teleport Confirm",
+        0x0A: "Chunk Batch Received",
+        0x0C: "Client Tick End",
+        0x1B: "Keep Alive",
+        0x1E: "Set Player Position and Rotation",
+        0x2B: "Player Loaded",
+    },
+    "server": {
+        0x0B: "Chunk Batch Finished",
+        0x0C: "Chunk Batch Start",
+        0x26: "Game Event",
+        0x2B: "Keep Alive",
+        0x2C: "Chunk Data and Light",
+        0x30: "Login",
+        0x46: "Synchronize Player Position",
+        0x5C: "Set Center Chunk",
+        0x5F: "Set Default Spawn Position",
     },
 }
 STATE_NAMES = {1: "Status", 2: "Login", 3: "Transfer"}
@@ -76,7 +99,12 @@ def decode_packet_fields(payload, packet_id, direction, state):
             status, offset = minecraft.decode_string(payload, offset, maximum_length=MAX_CAPTURE_PACKET_SIZE)
             if offset != len(payload):
                 raise ValueError("trailing data in status response")
-            return [f"status_json={status!r}"]
+            status_data = json.loads(status)
+            favicon = status_data.pop("favicon", None)
+            return [
+                f"status_json={json.dumps(status_data, ensure_ascii=False, separators=(',', ':'))!r}",
+                f"favicon_present={favicon is not None}",
+            ]
 
         if state == "Status" and packet_id == 1:
             if len(payload) - offset != 8:
@@ -209,6 +237,135 @@ def decode_packet_fields(payload, packet_id, direction, state):
             entry_count, _ = minecraft.decode_varint(payload, offset)
             return [f"registry={registry!r}", f"entry_count={entry_count}"]
 
+        if state == "Play":
+            if direction == "client" and packet_id == 0x00:
+                teleport_id, offset = minecraft.decode_varint(payload, offset)
+                if offset != len(payload):
+                    raise ValueError("trailing data in Teleport Confirm")
+                return [f"teleport_id={teleport_id}"]
+
+            if direction == "client" and packet_id == 0x0A:
+                if len(payload) - offset != 4:
+                    raise ValueError("invalid Chunk Batch Received payload length")
+                batch_size = struct.unpack_from(">f", payload, offset)[0]
+                return [f"desired_batch_size={batch_size}"]
+
+            if direction == "client" and packet_id == 0x0C:
+                if offset != len(payload):
+                    raise ValueError("trailing data in Client Tick End")
+                return []
+
+            if direction == "client" and packet_id == 0x1B:
+                if len(payload) - offset != 8:
+                    raise ValueError("invalid serverbound Keep Alive payload length")
+                keep_alive_id = struct.unpack_from(">q", payload, offset)[0]
+                return [f"keep_alive_id={keep_alive_id}"]
+
+            if direction == "client" and packet_id == 0x1E:
+                if len(payload) - offset != 33:
+                    raise ValueError("invalid player position and rotation payload length")
+                x, y, z, yaw, pitch = struct.unpack_from(">dddff", payload, offset)
+                on_ground, offset = decode_boolean(payload, offset + 32)
+                return [
+                    f"x={x}",
+                    f"y={y}",
+                    f"z={z}",
+                    f"yaw={yaw}",
+                    f"pitch={pitch}",
+                    f"on_ground={on_ground}",
+                ]
+
+            if direction == "client" and packet_id == 0x2B:
+                if offset != len(payload):
+                    raise ValueError("trailing data in Player Loaded")
+                return []
+
+            if direction == "server" and packet_id == 0x0B:
+                batch_size, offset = minecraft.decode_varint(payload, offset)
+                if offset != len(payload):
+                    raise ValueError("trailing data in Chunk Batch Finished")
+                return [f"batch_size={batch_size}"]
+
+            if direction == "server" and packet_id == 0x0C:
+                if offset != len(payload):
+                    raise ValueError("trailing data in Chunk Batch Start")
+                return []
+
+            if direction == "server" and packet_id == 0x26:
+                if len(payload) - offset != 5:
+                    raise ValueError("invalid Game Event payload length")
+                event_id, value = struct.unpack_from(">Bf", payload, offset)
+                fields = [f"event_id={event_id}", f"value={value}"]
+                if event_id == 13:
+                    fields.append("event='Start Waiting for Level Chunks'")
+                return fields
+
+            if direction == "server" and packet_id == 0x2B:
+                if len(payload) - offset != 8:
+                    raise ValueError("invalid clientbound Keep Alive payload length")
+                keep_alive_id = struct.unpack_from(">q", payload, offset)[0]
+                return [f"keep_alive_id={keep_alive_id}"]
+
+            if direction == "server" and packet_id == 0x2C:
+                if len(payload) - offset < 8:
+                    raise ValueError("truncated Chunk Data coordinates")
+                chunk_x, chunk_z = struct.unpack_from(">ii", payload, offset)
+                return [f"chunk_x={chunk_x}", f"chunk_z={chunk_z}"]
+
+            if direction == "server" and packet_id == 0x30:
+                if len(payload) - offset < 4:
+                    raise ValueError("truncated Play Login entity ID")
+                entity_id = struct.unpack_from(">i", payload, offset)[0]
+                return [f"entity_id={entity_id}"]
+
+            if direction == "server" and packet_id == 0x46:
+                teleport_id, offset = minecraft.decode_varint(payload, offset)
+                if len(payload) - offset != 60:
+                    raise ValueError("invalid Synchronize Player Position payload length")
+                x, y, z, velocity_x, velocity_y, velocity_z, yaw, pitch, flags = struct.unpack_from(
+                    ">6d2fI", payload, offset
+                )
+                return [
+                    f"teleport_id={teleport_id}",
+                    f"x={x}",
+                    f"y={y}",
+                    f"z={z}",
+                    f"velocity=({velocity_x}, {velocity_y}, {velocity_z})",
+                    f"yaw={yaw}",
+                    f"pitch={pitch}",
+                    f"relative_flags=0x{flags:08x}",
+                ]
+
+            if direction == "server" and packet_id == 0x5C:
+                chunk_x, offset = minecraft.decode_varint(payload, offset)
+                chunk_z, offset = minecraft.decode_varint(payload, offset)
+                if offset != len(payload):
+                    raise ValueError("trailing data in Set Center Chunk")
+                return [f"chunk_x={chunk_x}", f"chunk_z={chunk_z}"]
+
+            if direction == "server" and packet_id == 0x5F:
+                dimension, offset = minecraft.decode_string(payload, offset)
+                if len(payload) - offset != 16:
+                    raise ValueError("invalid Set Default Spawn Position payload length")
+                packed_position = struct.unpack_from(">q", payload, offset)[0]
+                yaw, pitch = struct.unpack_from(">ff", payload, offset + 8)
+
+                x = (packed_position >> 38) & 0x3FFFFFF
+                z = (packed_position >> 12) & 0x3FFFFFF
+                y = packed_position & 0xFFF
+                if x & (1 << 25):
+                    x -= 1 << 26
+                if z & (1 << 25):
+                    z -= 1 << 26
+                if y & (1 << 11):
+                    y -= 1 << 12
+                return [
+                    f"dimension={dimension!r}",
+                    f"block_position=({x}, {y}, {z})",
+                    f"yaw={yaw}",
+                    f"pitch={pitch}",
+                ]
+
     except (ValueError, UnicodeDecodeError) as error:
         return [f"field_decode_error={str(error)!r}"]
 
@@ -228,7 +385,7 @@ def format_timestamp(timestamp_ns):
     return f"{timestamp:%Y-%m-%dT%H:%M:%S}.{nanoseconds:09d}Z"
 
 
-def describe_packets(packets, direction, next_state, handshake):
+def describe_packets(packets, direction, next_state, handshake, play_start_order=None):
     if next_state == 1:
         state = "Status"
     elif next_state == 2:
@@ -260,6 +417,14 @@ def describe_packets(packets, direction, next_state, handshake):
             events.append((timestamp_ns, record_index, packet_lines))
             continue
 
+        if (
+            direction == "client"
+            and state == "Configuration"
+            and play_start_order is not None
+            and (timestamp_ns, record_index) > play_start_order
+        ):
+            state = "Play"
+
         packet_state = state
         if state == "Login" and direction == "client":
             if packet_id == 0 and not login_started:
@@ -281,10 +446,16 @@ def describe_packets(packets, direction, next_state, handshake):
                 name = CONFIGURATION_NAMES[direction][packet_id]
             else:
                 name = LOGIN_NAMES[direction].get(packet_id, "Unknown")
+        elif state == "Configuration" and direction == "server" and packet_id == 0x30:
+            packet_state = "Play"
+            state = "Play"
+            name = PLAY_NAMES[direction][packet_id]
         elif state == "Status":
             name = STATUS_NAMES[direction].get(packet_id, "Unknown")
         elif state == "Configuration":
             name = CONFIGURATION_NAMES[direction].get(packet_id, "Unknown")
+        elif state == "Play":
+            name = PLAY_NAMES[direction].get(packet_id, "Unknown")
         else:
             name = "Unknown"
 
@@ -298,7 +469,45 @@ def describe_packets(packets, direction, next_state, handshake):
             packet_lines.append(f"    fields: {', '.join(fields)}")
         packet_lines.extend(format_payload_hex(payload))
         events.append((timestamp_ns, record_index, packet_lines))
-    return events
+
+    compacted_events = []
+    tick_end_events = []
+
+    def flush_tick_end_events():
+        if not tick_end_events:
+            return
+        if len(tick_end_events) == 1:
+            compacted_events.append(tick_end_events[0])
+        else:
+            first_timestamp, _, _ = tick_end_events[0]
+            last_timestamp, record_index, _ = tick_end_events[-1]
+            compacted_events.append(
+                (
+                    last_timestamp,
+                    record_index,
+                    [
+                        f"  [{format_timestamp(last_timestamp)}] C->S Play: Client Tick End "
+                        f"(id=0x0c, count={len(tick_end_events)}, "
+                        f"first_seen={format_timestamp(first_timestamp)}, "
+                        f"last_seen={format_timestamp(last_timestamp)})"
+                    ],
+                )
+            )
+        tick_end_events.clear()
+
+    for event in sorted(events, key=lambda item: (item[0], item[1])):
+        is_client_tick_end = (
+            direction == "client"
+            and len(event[2]) > 0
+            and "C->S Play: Client Tick End (id=0x0c" in event[2][0]
+        )
+        if is_client_tick_end:
+            tick_end_events.append(event)
+            continue
+        flush_tick_end_events()
+        compacted_events.append(event)
+    flush_tick_end_events()
+    return compacted_events
 
 
 def analyze_capture(capture_path, port):
@@ -327,7 +536,15 @@ def analyze_capture(capture_path, port):
 
         handshake_packets = [(packet_id, payload) for _, _, packet_id, payload in client_packets]
         handshake = minecraft.get_handshake_state(handshake_packets)
-        connections.append((client, server, client_packets, server_packets, handshake))
+        play_start_order = next(
+            (
+                (timestamp_ns, record_index)
+                for timestamp_ns, record_index, packet_id, _ in server_packets
+                if packet_id == 0x30
+            ),
+            None,
+        )
+        connections.append((client, server, client_packets, server_packets, handshake, play_start_order))
 
     if not connections:
         details = "\n".join(lines)
@@ -336,7 +553,9 @@ def analyze_capture(capture_path, port):
             message += f"\n{details}"
         raise ValueError(message)
 
-    for number, (client, server, client_packets, server_packets, handshake) in enumerate(connections, 1):
+    for number, (client, server, client_packets, server_packets, handshake, play_start_order) in enumerate(
+        connections, 1
+    ):
         lines.append(f"\nConnection {number}: {client[0]}:{client[1]} -> {server[0]}:{server[1]}")
         if handshake is None:
             next_state = None
@@ -344,8 +563,8 @@ def analyze_capture(capture_path, port):
         else:
             protocol, next_state = handshake
             lines.append(f"  Protocol version: {protocol}")
-        packet_events = describe_packets(client_packets, "client", next_state, handshake)
-        packet_events.extend(describe_packets(server_packets, "server", next_state, handshake))
+        packet_events = describe_packets(client_packets, "client", next_state, handshake, play_start_order)
+        packet_events.extend(describe_packets(server_packets, "server", next_state, handshake, play_start_order))
         for _, _, packet_lines in sorted(packet_events, key=lambda event: (event[0], event[1])):
             lines.extend(packet_lines)
     return "\n".join(lines) + "\n"

@@ -5,22 +5,31 @@
 #include "Protocol.h"
 
 #include "ConfigurationData.h"
+#include "Protocol/ChunkDataSerializer.h"
+#include "Protocol/PacketEncoding.h"
+#include "Protocol/PlayPacketEncoder.h"
+#include "World/FlatWorld.h"
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 namespace {
+
+using PacketEncoding::AppendVarInt;
 
 constexpr std::uint32_t MaxPacketSize          = 1024 * 1024;
 constexpr std::size_t   MaxServerAddressLength = 255;
@@ -43,6 +52,19 @@ constexpr std::uint32_t ServerboundConfigurationSettings      = 0x00;  // 客户
 constexpr std::uint32_t ServerboundConfigurationCustomPayload = 0x02;
 constexpr std::uint32_t ServerboundSelectKnownPacks           = 0x07;  // 客户端向服务器发送已知资源包选择数据包
 constexpr std::uint32_t ServerboundFinishConfiguration        = 0x03;  // 客户端向服务器发送配置完成数据包
+
+constexpr std::uint32_t ServerboundTeleportConfirm    = 0x00;
+constexpr std::uint32_t ServerboundChunkBatchReceived = 0x0a;
+constexpr std::uint32_t ServerboundKeepAlive          = 0x1b;
+constexpr std::uint32_t ServerboundPlayerLoaded       = 0x2b;
+
+constexpr std::int32_t  ViewDistance      = 2;  // 初始视距，以区块为单位。
+constexpr std::uint32_t InitialTeleportId = 1;
+
+using Clock                             = std::chrono::steady_clock;
+constexpr auto KeepAliveInterval        = std::chrono::seconds(15);
+constexpr auto KeepAliveResponseTimeout = std::chrono::seconds(30);
+constexpr auto PlayPacketReadTimeout    = std::chrono::seconds(5);
 
 /**
  * @brief 从字节流中读取一个 VarInt 值。
@@ -120,20 +142,6 @@ bool SendExact(int a_Socket, const std::uint8_t* a_Data, std::size_t a_Size) {
     return true;
 }
 
-/**
- * @brief 将一个 VarInt 值编码为字节流，并追加到输出缓冲区中。
- * @param a_Output 输出缓冲区，用于存储编码后的字节流。
- * @param a_Value 要编码的 VarInt 值。
- */
-void AppendVarInt(std::vector<std::uint8_t>& a_Output, std::uint32_t a_Value) {
-    do {
-        auto Byte = static_cast<std::uint8_t>(a_Value & 0x7f);
-        a_Value >>= 7;
-        if (a_Value != 0) { Byte |= 0x80; }
-        a_Output.push_back(Byte);
-    } while (a_Value != 0);
-}
-
 bool ReadVarInt(const std::vector<std::uint8_t>& a_Input, std::size_t& a_Offset, std::uint32_t& a_Value) {
     a_Value = 0;
     for (unsigned Index = 0; Index < 5; ++Index) {
@@ -167,7 +175,56 @@ Protocol::~Protocol() {
     if (m_Socket >= 0) { close(m_Socket); }
 }
 
-bool Protocol::ReadPacket(std::vector<std::uint8_t>& a_Packet) {
+bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::time_point& a_PacketDeadline, KeepAliveState& a_KeepAlive) {
+    while (a_Size > 0) {
+        const auto Now = Clock::now();
+        if (Now >= a_PacketDeadline) { return false; }
+
+        // 每次读取前检查心跳，即使套接字一直可读也会按时处理。
+        if (Now >= a_KeepAlive.Deadline) {
+            if (a_KeepAlive.PendingId) { return false; }
+
+            const auto Id = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Now.time_since_epoch()).count());
+            if (!SendPacket(Protocol774::BuildKeepAlivePayload(Id))) { return false; }
+            a_KeepAlive.PendingId = Id;
+            a_KeepAlive.Deadline  = Clock::now() + KeepAliveResponseTimeout;
+            continue;
+        }
+
+        const auto BytesRead = recv(m_Socket, a_Data, a_Size, MSG_DONTWAIT);
+        if (BytesRead > 0) {
+            // 长度前缀和载荷从首字节起共用一个截止时间。
+            if (a_PacketDeadline == Clock::time_point::max()) { a_PacketDeadline = Now + PlayPacketReadTimeout; }
+            a_Data += BytesRead;
+            a_Size -= static_cast<std::size_t>(BytesRead);
+            continue;
+        }
+        if (BytesRead == 0 /*TCP读到EOF*/) { return false; }
+        if (errno == EINTR) { continue; }
+        if ((errno != EAGAIN) && (errno != EWOULDBLOCK)) { return false; }
+
+        // BytesRead == -1
+
+        const auto WakeTime = std::min(a_PacketDeadline, a_KeepAlive.Deadline);
+        const auto WaitTime = std::chrono::ceil<std::chrono::milliseconds>(WakeTime - Clock::now());
+        if (WaitTime.count() <= 0) { continue; }
+
+        pollfd     SocketEvent{m_Socket, POLLIN, 0};
+        const auto PollResult = poll(&SocketEvent, 1, static_cast<int>(WaitTime.count()));
+        if ((PollResult < 0) && (errno != EINTR)) { return false; }
+        if ((PollResult > 0) && ((SocketEvent.revents & (POLLERR | POLLNVAL)) != 0)) { return false; }
+    }
+    return Clock::now() < a_PacketDeadline;
+}
+
+bool Protocol::ReadPacket(std::vector<std::uint8_t>& a_Packet, KeepAliveState* a_KeepAlive) {
+    auto       PacketDeadline = Clock::time_point::max();  // 一个包共用一个Deadline
+    const auto ReadBytes      = [&](std::uint8_t* a_Data, std::size_t a_Size) {
+        if (a_KeepAlive == nullptr) { return ReadExact(m_Socket, a_Data, a_Size); }
+
+        return ReadPlayBytes(a_Data, a_Size, PacketDeadline, *a_KeepAlive);
+    };
+
     std::uint32_t Length = 0;
 
     // Minecraft 的 TCP 包格式是[VarInt 长度前缀][payload（长度为 Length 字节）]
@@ -178,7 +235,7 @@ bool Protocol::ReadPacket(std::vector<std::uint8_t>& a_Packet) {
     // 最高位（0x80）是「继续标志」：为 1 表示后面还有字节，为 0 表示这是最后一个字节；
     for (unsigned Index = 0; Index < 5; ++Index) {
         std::uint8_t Byte = 0;
-        if (!ReadExact(m_Socket, &Byte, 1)) { return false; }
+        if (!ReadBytes(&Byte, 1)) { return false; }
         if ((Index == 4) && ((Byte & 0xf0) != 0)) {
             // 32 位整数最多用第 5 字节的低4位表示（5×7 = 35 位，够 32 位）。
             return false;
@@ -189,7 +246,7 @@ bool Protocol::ReadPacket(std::vector<std::uint8_t>& a_Packet) {
         {
             if ((Length == 0) || (Length > MaxPacketSize)) { return false; }
             a_Packet.resize(Length);
-            return ReadExact(m_Socket, a_Packet.data(), a_Packet.size());
+            return ReadBytes(a_Packet.data(), a_Packet.size());
         }
     }
     return false;
@@ -432,6 +489,101 @@ void Protocol::HandleConfiguration() {
     m_State = State::Play;
 }
 
+void Protocol::HandlePlay() {
+    if (!SendPlayInitialization() || !SendInitialChunks()) { return; }
+    RunPlayLoop();
+}
+
+bool Protocol::SendPlayInitialization() {
+    // 水平坐标加半格，让玩家出现在出生方块的中心。
+    constexpr auto PlayerX = FlatWorld::SpawnX + 0.5;
+    constexpr auto PlayerZ = FlatWorld::SpawnZ + 0.5;
+
+    return SendPacket(Protocol774::BuildPlayLoginPayload(static_cast<std::uint32_t>(ViewDistance))) &&
+           SendPacket(Protocol774::BuildPlayerPositionPayload(InitialTeleportId, PlayerX, FlatWorld::SpawnY, PlayerZ)) &&
+           SendPacket(Protocol774::BuildSpawnPositionPayload(FlatWorld::SpawnX, FlatWorld::SpawnY, FlatWorld::SpawnZ)) &&
+           SendPacket(Protocol774::BuildStartWaitingForLevelChunksPayload()) &&
+           SendPacket(Protocol774::BuildViewPositionPayload(FlatWorld::SpawnChunk.X, FlatWorld::SpawnChunk.Z));
+}
+
+bool Protocol::SendInitialChunks() {
+    // 先准备中心出生区块，再按 z/x 顺序补齐视距内的空区块。
+    std::vector<ChunkCoordinates> InitialChunks;
+    constexpr auto                ChunkDiameter = ViewDistance * 2 + 1;
+
+    InitialChunks.reserve(static_cast<std::size_t>(ChunkDiameter * ChunkDiameter));
+
+    InitialChunks.push_back(FlatWorld::SpawnChunk);
+    for (std::int32_t OffsetZ = -ViewDistance; OffsetZ <= ViewDistance; ++OffsetZ) {
+        for (std::int32_t OffsetX = -ViewDistance; OffsetX <= ViewDistance; ++OffsetX) {
+            const ChunkCoordinates Coordinates{FlatWorld::SpawnChunk.X + OffsetX, FlatWorld::SpawnChunk.Z + OffsetZ};
+
+            if (Coordinates == FlatWorld::SpawnChunk) { continue; }
+            InitialChunks.push_back(Coordinates);
+        }
+    }
+
+    // 控制每个批次的区块数，客户端会在批次完成后反馈期望的批次大小。
+    //! 暂时还未实现根据客户端期望返回批次
+    constexpr std::size_t ChunkBatchSize  = 9;
+    const auto            ChunkBatchStart = Protocol774::BuildChunkBatchStartPayload();
+
+    for (std::size_t BatchBegin = 0; BatchBegin < InitialChunks.size(); BatchBegin += ChunkBatchSize) {
+        if (!SendPacket(ChunkBatchStart)) { return false; }
+
+        const auto BatchEnd = std::min(BatchBegin + ChunkBatchSize, InitialChunks.size());
+
+        for (auto Index = BatchBegin; Index < BatchEnd; ++Index) {
+            const auto Chunk = FlatWorld::GenerateChunk(InitialChunks[Index]);
+
+            if (!SendPacket(Protocol774::SerializeChunk(Chunk))) { return false; }
+        }
+
+        const auto ChunkCount = static_cast<std::uint32_t>(BatchEnd - BatchBegin);
+
+        if (!SendPacket(Protocol774::BuildChunkBatchFinishedPayload(ChunkCount))) { return false; }
+    }
+    return true;
+}
+
+void Protocol::RunPlayLoop() {
+    KeepAliveState            KeepAlive{Clock::now() + KeepAliveInterval, std::nullopt};
+    std::vector<std::uint8_t> Packet;
+
+    while (ReadPacket(Packet, &KeepAlive)) {
+        std::size_t   Offset   = 0;
+        std::uint32_t PacketId = 0;
+
+        if (!ReadVarInt(Packet, Offset, PacketId)) { return; }
+
+        if (PacketId == ServerboundTeleportConfirm) {
+            // 确认包中的传送 ID 必须与进服时发送的 ID 一致，且包中不能包含额外数据。
+            std::uint32_t TeleportId = 0;
+
+            if (!ReadVarInt(Packet, Offset, TeleportId) || (TeleportId != InitialTeleportId) || (Offset != Packet.size())) { return; }
+        } else if (PacketId == ServerboundKeepAlive) {
+            // 只有收到预期心跳 ID 时才重新安排下一次心跳。
+            if ((Packet.size() != Offset + sizeof(std::uint64_t)) || !KeepAlive.PendingId) { continue; }
+
+            std::uint64_t KeepAliveId = 0;
+
+            for (std::size_t Index = 0; Index < sizeof(KeepAliveId); ++Index) { KeepAliveId = (KeepAliveId << 8) | Packet[Offset + Index]; }
+            const auto Now = Clock::now();
+            if (Now >= KeepAlive.Deadline) { return; }
+            if (KeepAliveId == *KeepAlive.PendingId) {
+                KeepAlive.PendingId.reset();
+                KeepAlive.Deadline = Now + KeepAliveInterval;
+            }
+        } else if ((PacketId == ServerboundChunkBatchReceived) && (Packet.size() != Offset + sizeof(float))) {
+            // 区块批次接收反馈包必须严格包含一个浮点数载荷。
+            return;
+        } else if ((PacketId == ServerboundPlayerLoaded) && (Offset != Packet.size())) {
+            // 玩家加载完成包不应携带额外数据。
+            return;
+        }
+    }
+}
+
 void Protocol::Handle() {
     timeval Timeout{5, 0};
     if ((setsockopt(m_Socket, SOL_SOCKET, SO_RCVTIMEO, &Timeout, sizeof(Timeout)) < 0) ||
@@ -457,5 +609,5 @@ void Protocol::Handle() {
         HandleConfiguration();
     }
 
-    // TODO: Play 状态的数据包及世界逻辑尚未实现。
+    if (m_State == State::Play) { HandlePlay(); }
 }

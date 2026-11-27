@@ -7,7 +7,11 @@ add_executable(myServer
 	src/main.cpp
 	src/ConfigurationData.cpp
 	src/Protocol.cpp
+	src/Protocol/ChunkDataSerializer.cpp
+	src/Protocol/PlayPacketEncoder.cpp
 	src/Server.cpp
+	src/World/ChunkData.cpp
+	src/World/FlatWorld.cpp
 )
 target_compile_features(myServer PRIVATE cxx_std_20)
 target_link_libraries(myServer PRIVATE Threads::Threads)

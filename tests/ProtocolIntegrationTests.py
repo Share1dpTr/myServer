@@ -81,6 +81,20 @@ def read_packet(connection):
     raise AssertionError("Packet length VarInt is too long")
 
 
+def extract_chunk_data(chunk_packet):
+    offset = 9
+    heightmap_count, offset = decode_varint(chunk_packet, offset)
+    for _ in range(heightmap_count):
+        _, offset = decode_varint(chunk_packet, offset)
+        long_count, offset = decode_varint(chunk_packet, offset)
+        offset += long_count * 8
+    chunk_data_length, offset = decode_varint(chunk_packet, offset)
+    chunk_data = chunk_packet[offset : offset + chunk_data_length]
+    if len(chunk_data) != chunk_data_length:
+        raise AssertionError("Truncated chunk data")
+    return chunk_data
+
+
 def make_handshake(port, next_state, protocol=PROTOCOL_VERSION):
     address = b"localhost"
     payload = (
@@ -295,6 +309,190 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self.assertEqual(read_packet(connection), self.configuration_packets[-2])
             self.assertEqual(read_packet(connection), self.configuration_packets[-1])
             connection.sendall(b"\x01\x03")  # Finish Configuration acknowledgment.
+
+            view_distance = 2
+            chunk_diameter = view_distance * 2 + 1
+            chunk_count = chunk_diameter * chunk_diameter
+            chunk_batch_size = 9
+            batch_sizes = [
+                min(chunk_batch_size, chunk_count - offset)
+                for offset in range(0, chunk_count, chunk_batch_size)
+            ]
+            play_packets = [read_packet(connection) for _ in range(5 + chunk_count + 2 * len(batch_sizes))]
+            play_started = time.monotonic()
+            play_packet_ids = [decode_varint(packet)[0] for packet in play_packets]
+            self.assertEqual(play_packet_ids[:5], [0x30, 0x46, 0x5F, 0x26, 0x5C])
+            # Start Waiting for Level Chunks before the first chunk batch.
+            self.assertEqual(play_packets[3], b"\x26\x0d\x00\x00\x00\x00")
+            self.assertEqual(struct.unpack_from(">i", play_packets[0], 1)[0], 1)
+
+            offset = 1 + 4 + 1
+            world_count, offset = decode_varint(play_packets[0], offset)
+            world_names = []
+            for _ in range(world_count):
+                world_length, offset = decode_varint(play_packets[0], offset)
+                world_names.append(play_packets[0][offset : offset + world_length].decode("utf-8"))
+                offset += world_length
+            self.assertEqual(
+                world_names,
+                ["minecraft:overworld", "minecraft:the_end", "minecraft:the_nether"],
+            )
+
+            chunk_packets = []
+            packet_offset = 5
+            for expected_batch_size in batch_sizes:
+                self.assertEqual(play_packet_ids[packet_offset], 0x0C)
+                packet_offset += 1
+                chunk_packets.extend(play_packets[packet_offset : packet_offset + expected_batch_size])
+                self.assertEqual(play_packet_ids[packet_offset : packet_offset + expected_batch_size], [0x2C] * expected_batch_size)
+                packet_offset += expected_batch_size
+                self.assertEqual(play_packet_ids[packet_offset], 0x0B)
+                batch_size, batch_offset = decode_varint(play_packets[packet_offset], 1)
+                self.assertEqual((batch_size, batch_offset), (expected_batch_size, len(play_packets[packet_offset])))
+                packet_offset += 1
+            self.assertEqual(packet_offset, len(play_packets))
+
+            chunk_coordinates = [struct.unpack_from(">ii", packet, 1) for packet in chunk_packets]
+            expected_coordinates = {
+                (chunk_x, chunk_z)
+                for chunk_x in range(-view_distance, view_distance + 1)
+                for chunk_z in range(-view_distance, view_distance + 1)
+            }
+            self.assertEqual(set(chunk_coordinates), expected_coordinates)
+            self.assertEqual(len(chunk_coordinates), chunk_count)
+
+            chunk_packet = next(
+                packet for packet, coordinates in zip(chunk_packets, chunk_coordinates) if coordinates == (0, 0)
+            )
+            neighbor_chunk_packet = next(
+                packet for packet, coordinates in zip(chunk_packets, chunk_coordinates) if coordinates == (-2, -2)
+            )
+            neighbor_chunk_data = extract_chunk_data(neighbor_chunk_packet)
+            neighbor_section_offset = 0
+            for _ in range(8):
+                block_count = struct.unpack_from(">h", neighbor_chunk_data, neighbor_section_offset)[0]
+                neighbor_section_offset += 2
+                block_bits = neighbor_chunk_data[neighbor_section_offset]
+                neighbor_section_offset += 1
+                self.assertEqual((block_count, block_bits), (0, 0))
+                block_palette, neighbor_section_offset = decode_varint(
+                    neighbor_chunk_data, neighbor_section_offset
+                )
+                self.assertEqual(block_palette, 0)
+                biome_bits = neighbor_chunk_data[neighbor_section_offset]
+                neighbor_section_offset += 1
+                biome_value, neighbor_section_offset = decode_varint(
+                    neighbor_chunk_data, neighbor_section_offset
+                )
+                self.assertEqual((biome_bits, biome_value), (0, 40))
+
+            offset = 9
+            heightmap_count, offset = decode_varint(chunk_packet, offset)
+            self.assertEqual(heightmap_count, 3)
+            for expected_type in (4, 5, 1):
+                heightmap_type, offset = decode_varint(chunk_packet, offset)
+                self.assertEqual(heightmap_type, expected_type)
+                long_count, offset = decode_varint(chunk_packet, offset)
+                self.assertEqual(long_count, 37)
+                offset += long_count * 8
+
+            chunk_data_length, offset = decode_varint(chunk_packet, offset)
+            chunk_data = chunk_packet[offset : offset + chunk_data_length]
+            self.assertEqual(len(chunk_data), chunk_data_length)
+            offset += chunk_data_length
+
+            section_offset = 0
+            for section_index in range(24):
+                block_count = struct.unpack_from(">h", chunk_data, section_offset)[0]
+                section_offset += 2
+                block_bits = chunk_data[section_offset]
+                section_offset += 1
+                block_palette = []
+                packed_blocks = []
+                if block_bits == 0:
+                    palette_value, section_offset = decode_varint(chunk_data, section_offset)
+                    block_palette.append(palette_value)
+                else:
+                    palette_length, section_offset = decode_varint(chunk_data, section_offset)
+                    for _ in range(palette_length):
+                        palette_value, section_offset = decode_varint(chunk_data, section_offset)
+                        block_palette.append(palette_value)
+                    if block_bits == 4:
+                        packed_blocks = struct.unpack_from(">256Q", chunk_data, section_offset)
+                        section_offset += 256 * 8
+                    else:
+                        self.fail(f"Unexpected block palette width: {block_bits}")
+
+                biome_bits = chunk_data[section_offset]
+                section_offset += 1
+                biome_value, section_offset = decode_varint(chunk_data, section_offset)
+                self.assertEqual((biome_bits, biome_value), (0, 40))
+
+                if section_index == 7:
+                    self.assertEqual(block_count, 768)
+                    self.assertEqual(block_palette, [0, 8, 10])
+                    self.assertEqual(packed_blocks[-16:], (0x1111111111111111,) * 16)
+                else:
+                    self.assertEqual((block_count, block_palette), (0, [0]))
+            self.assertEqual(section_offset, len(chunk_data))
+
+            block_entity_count, offset = decode_varint(chunk_packet, offset)
+            self.assertEqual(block_entity_count, 0)
+            sky_mask_count, offset = decode_varint(chunk_packet, offset)
+            self.assertEqual(sky_mask_count, 1)
+            sky_mask = struct.unpack_from(">Q", chunk_packet, offset)[0]
+            self.assertEqual(sky_mask, (1 << 26) - 1)
+            offset += 8
+            for expected_mask_count in (0, 0, 1):
+                mask_count, offset = decode_varint(chunk_packet, offset)
+                self.assertEqual(mask_count, expected_mask_count)
+                if mask_count:
+                    mask = struct.unpack_from(">Q", chunk_packet, offset)[0]
+                    self.assertEqual(mask, (1 << 26) - 1)
+                    offset += 8
+            sky_light_count, offset = decode_varint(chunk_packet, offset)
+            self.assertEqual(sky_light_count, 26)
+            for _ in range(sky_light_count):
+                light_length, offset = decode_varint(chunk_packet, offset)
+                self.assertEqual(light_length, 2048)
+                offset += light_length
+            block_light_count, offset = decode_varint(chunk_packet, offset)
+            self.assertEqual(block_light_count, 0)
+            self.assertEqual(offset, len(chunk_packet))
+
+            connection.sendall(frame(b"\x00\x01"))  # Teleport Confirm.
+            connection.sendall(frame(b"\x2b"))  # Player Loaded.
+            time.sleep(1.2)
+            connection.settimeout(0.2)
+            with self.assertRaises(socket.timeout):
+                connection.recv(1, socket.MSG_PEEK)
+
+            # Leave a Chunk Batch Received packet incomplete across the first heartbeat.
+            chunk_ack = frame(b"\x0a" + struct.pack(">f", 4.0))
+            time.sleep(max(0, play_started + 13 - time.monotonic()))
+            connection.sendall(chunk_ack[:2])
+            connection.settimeout(4)
+            keep_alive_packet = read_packet(connection)
+            packet_id, offset = decode_varint(keep_alive_packet)
+            self.assertEqual(packet_id, 0x2B)
+            self.assertEqual(len(keep_alive_packet) - offset, 8)
+            connection.sendall(chunk_ack[2:])
+            connection.sendall(frame(encode_varint(0x1B) + keep_alive_packet[offset:]))
+
+            # A matching reply schedules another heartbeat. A wrong reply leaves its deadline in place.
+            connection.settimeout(18)
+            next_keep_alive = read_packet(connection)
+            received_at = time.monotonic()
+            packet_id, offset = decode_varint(next_keep_alive)
+            self.assertEqual(packet_id, 0x2B)
+            self.assertEqual(len(next_keep_alive) - offset, 8)
+            self.assertNotEqual(next_keep_alive, keep_alive_packet)
+            connection.sendall(frame(b"\x1b" + keep_alive_packet[1:]))
+
+            # An unfinished length prefix cannot postpone the 30-second response deadline.
+            time.sleep(max(0, received_at + 27 - time.monotonic()))
+            connection.sendall(b"\x80")
+            connection.settimeout(4.5)
             self.assertEqual(connection.recv(1), b"")
 
     def test_configuration_rejects_unoffered_known_pack(self):

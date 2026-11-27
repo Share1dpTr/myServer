@@ -1,16 +1,19 @@
 # Minimal Minecraft Java Server
 
 A small, standalone TCP server that implements the Minecraft Java Edition
-server-list status exchange, offline-mode login, and the protocol-774
-Configuration state. It reports Minecraft 1.21.11, zero online players, and
-the included server icon. Login does not authenticate players and echoes the
-UUID supplied by the client.
+server-list status exchange, offline-mode login, Configuration, and a minimal
+protocol-774 Play session. It reports Minecraft 1.21.11, zero online players,
+and the included server icon. Login does not authenticate players and echoes
+the UUID supplied by the client.
 
 Configuration packets are loaded from a snapshot extracted from a local
 vanilla 1.21.11 server capture. The snapshot contains Feature Flags, the
 `minecraft:core` Known Pack, all Registry Data packets, Tags, and
 Finish Configuration. The capture and extracted snapshot are local inputs and
-are ignored by Git. Play-state world and gameplay packets are not implemented.
+are ignored by Git. After Configuration, the server sends a flat Overworld
+with a 5x5 initial chunk area and a grass-and-dirt spawn platform in its center,
+then keeps the connection alive and answers Keep Alive packets. Additional
+chunks, movement simulation, and gameplay interactions are not implemented.
 
 ## Build and run
 
@@ -57,9 +60,10 @@ using the same filename with a `.txt` extension. The report extracts readable
 fields from known packets, including the handshake address, status JSON and
 Ping/Pong values, login name/UUID and profile-property names, all Client
 Information settings, custom-payload channel/brand, feature flags, Known Packs,
-and registry names/counts; complex binary data is represented by a short hex
-preview. Press `Ctrl+C` to stop early; use `--duration 0` to keep capturing
-until interrupted.
+registry names/counts, and common Play-state packet fields. Repeated empty
+Client Tick End packets are summarized by count and time range; complex binary
+data is represented by a short hex preview. Press `Ctrl+C` to stop early; use
+`--duration 0` to keep capturing until interrupted.
 The pcap is saved under `build/` by default. On Linux, capturing may require
 tcpdump permissions. Use only on connections you are authorized to inspect.
 This helper is intended for the server's unencrypted, uncompressed protocol-774
@@ -95,6 +99,11 @@ snapshot into the build directory.
 - `src/ConfigurationData.cpp` loads and validates the configuration snapshot.
 - `src/Server.cpp` owns the listening socket and status response.
 - `src/Protocol.cpp` handles each client's packet framing and protocol states.
+- `src/World/ChunkData.h` defines chunk coordinates and in-memory block data.
+- `src/World/FlatWorld.cpp` generates the spawn platform and surrounding chunks.
+- `src/Protocol/ChunkDataSerializer.cpp` encodes a chunk as a protocol-774
+  Chunk Data and Light payload using the shared writers in
+  `src/Protocol/PacketEncoding.h`.
 - `tools/ExtractConfigurationSnapshot.py` extracts Configuration packets from
   an uncompressed vanilla TCP capture using `tcpdump`.
 - `tools/CaptureMinecraftConnection.py` captures a live local connection and
@@ -110,6 +119,6 @@ ctest --test-dir build --output-on-failure
 ```
 
 The automated integration test uses a small synthetic snapshot to verify
-packet order, Known Packs selection, Registry Data forwarding, Tags, and the
-Finish Configuration acknowledgment. It does not replace a real-client test
-against the full local snapshot.
+packet order, Known Packs selection, Registry Data forwarding, Tags, the
+Finish Configuration acknowledgment, and the initial Play packets. It does not
+replace a real-client test against the full local snapshot.

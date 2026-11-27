@@ -5,6 +5,8 @@
 #pragma once
 
 #include <array>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -25,6 +27,14 @@ class Protocol {
     void Handle();
 
    private:
+    // 有待确认 ID 时，Deadline 是响应截止时间；否则是下次发送时间。
+    struct KeepAliveState {
+        using Clock = std::chrono::steady_clock;
+
+        Clock::time_point            Deadline;
+        std::optional<std::uint64_t> PendingId;
+    };
+
     enum class State {
         Handshaking,
         Status,
@@ -35,10 +45,15 @@ class Protocol {
 
     /**
      * @brief 从套接字中读取一个完整的 Minecraft 数据包。
-     * @param a_Packet 输出参数，用于存储读取到的数据包字节流
+     * @param[out] a_Packet 输出参数，用于存储读取到的数据包字节流
+     * @param[in] a_KeepAlive Play 阶段的心跳状态，读取期间也会检查其截止时间
      * @return 如果成功读取到一个完整的数据包，则返回 true；否则返回 false
      */
-    bool ReadPacket(std::vector<std::uint8_t>& a_Packet);
+    bool ReadPacket(std::vector<std::uint8_t>& a_Packet, KeepAliveState* a_KeepAlive = nullptr);
+    bool ReadPlayBytes(std::uint8_t*                          a_Data,
+                       std::size_t                            a_Size,
+                       std::chrono::steady_clock::time_point& a_PacketDeadline,
+                       KeepAliveState&                        a_KeepAlive);
     bool SendPacket(const std::vector<std::uint8_t>& a_Payload);
 
     /**
@@ -65,8 +80,14 @@ class Protocol {
     bool IsConfigurationBrandPayload(const std::vector<std::uint8_t>& a_Packet);
     bool IsFinishConfigurationAcknowledged(const std::vector<std::uint8_t>& a_Packet);
 
-    int                                     m_Socket;
-    State                                   m_State;
-    std::string                             m_StatusResponse;
+    // 初始化最小世界，并保持 Play 阶段连接。
+    void HandlePlay();
+    bool SendPlayInitialization();
+    bool SendInitialChunks();
+    void RunPlayLoop();
+
+    int                                      m_Socket;
+    State                                    m_State;
+    std::string                              m_StatusResponse;
     std::shared_ptr<const ConfigurationData> m_ConfigurationData;
 };

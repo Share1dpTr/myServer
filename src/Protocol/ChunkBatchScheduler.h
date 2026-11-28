@@ -1,0 +1,68 @@
+#pragma once
+
+#include "../World/ChunkData.h"
+
+#include <chrono>
+#include <cstddef>
+#include <span>
+#include <vector>
+
+class ChunkBatchScheduler {
+   public:
+    using Clock = std::chrono::steady_clock;
+
+    /**
+     * @brief 用当前视区中尚未发送的区块替换待发队列。
+     * @param[in] a_Chunks 待发送的区块坐标，按发送优先级从高到低排列。
+     */
+    void SetPendingChunks(std::vector<ChunkCoordinates> a_Chunks);
+
+    /**
+     * @brief 确认上一批并更新后续发送速率。没有待确认批次时忽略反馈。
+     * @param[in] a_DesiredChunksPerTick 客户端期望每游戏刻接收的区块数，可以是小数。
+     * @pre 调用方已校验速率为有限正数。调度器会将其限制在 0.01～9 之间。
+     */
+    void Acknowledge(float a_DesiredChunksPerTick);
+
+    /**
+     * @brief 查询下一批最早可以发送的时间。
+     * @return 队列为空或等待确认时返回 Clock::time_point::max()，首批可立即发送时返回 Clock::time_point::min()。
+     */
+    Clock::time_point NextBatchTime() const;
+
+    /**
+     * @brief 按发送预算选出待发队列开头可立即发送的区块。
+     * @param[in] a_Now 当前单调时钟时间。
+     * @return 指向待发队列的只读视图。尚不可发送时返回空视图。
+     * @note 请在替换队列或调用 MarkBatchSent 前用完视图。
+     */
+    std::span<const ChunkCoordinates> DueBatch(Clock::time_point a_Now) const;
+
+    /**
+     * @brief 整批发送成功后移除队首已发送区块，保留小数预算，并等待客户端确认。
+     * @param[in] a_ChunkCount 本批实际发送的区块数，必须为正且不超过 DueBatch 给出的数量。
+     * @param[in] a_StartedAt 本批开始发送时的单调时钟时间，用于计算下一批的发送时间。
+     */
+    void MarkBatchSent(std::size_t a_ChunkCount, Clock::time_point a_StartedAt);
+
+   private:
+    /**
+     * @brief 根据上一批留下的小数预算和当前速率，计算攒够一个区块预算所需的刻数。
+     * @return 从上一批开始发送算起所需的游Tick数，最少为 1 Tick。
+     */
+    int TicksUntilBatch() const;
+
+    /**
+     * @brief 将等待期间积累的预算加到上一批留下的小数预算上。
+     * @return 本批的区块预算，至少为 1。整数部分用于选取待发区块，小数部分留给下一批。
+     */
+    double BatchQuota() const;
+
+    static constexpr double MaxChunksPerTick = 9.0;  // 每刻发送速率的上限，也是首批使用的默认速率。
+
+    std::vector<ChunkCoordinates> m_PendingChunks;                                      // 待发送的区块坐标，队首优先发送。
+    Clock::time_point             m_LastBatchStartedAt     = Clock::time_point::min();  // 上一批开始发送的时间，最小值表示尚未发送过。
+    double                        m_DesiredChunksPerTick   = MaxChunksPerTick;          // 当前采用的发送速率，单位为区块数每Tick。
+    double                        m_FractionalQuota        = 0.0;                       // 上一批预算的小数部分，留给下一批累积。
+    bool                          m_AwaitingAcknowledgment = false;                     // 上一批已发完，正在等待客户端确认。
+};

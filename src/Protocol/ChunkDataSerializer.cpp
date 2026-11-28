@@ -18,7 +18,7 @@ using PacketEncoding::AppendVarInt;
 
 constexpr std::uint32_t                ClientboundChunkDataAndLight = 0x2c;
 // Registry IDs in the order of BlockType and Biome, respectively.
-constexpr std::array<std::uint32_t, 3> BlockStateIds{0, 8, 10};
+constexpr std::array<std::uint32_t, 3> BlockStateIds{0 /*空气*/, 8 /*草方块*/, 10 /*泥土*/};
 constexpr std::array<std::uint32_t, 1> BiomeIds{40};
 
 constexpr unsigned BlockPaletteBits = 4;
@@ -52,7 +52,7 @@ void AppendPackedValues(std::vector<std::uint8_t>& a_Output, std::size_t a_Count
 /**
  * @brief 追加一个区块段的非空气方块数、方块状态调色板及其索引数据。
  * @param[in,out] a_Output 接收区块段方块数据的缓冲区。
- * @param[in] a_Blocks 区块段的 4096 个方块，按 X、Z、Y 的顺序排列，X 变化最快。
+ * @param[in] a_Blocks 区块段的 4096 个方块ID，按 X、Z、Y 的顺序排列，X 变化最快。
  */
 void AppendBlockStates(std::vector<std::uint8_t>& a_Output, std::span<const BlockType, ChunkData::BlocksPerSection> a_Blocks) {
     std::array<std::uint16_t, BlockStateIds.size()> BlockCounts{};
@@ -67,6 +67,7 @@ void AppendBlockStates(std::vector<std::uint8_t>& a_Output, std::span<const Bloc
     std::array<std::uint32_t, BlockStateIds.size()> Palette{};
     std::uint8_t                                    PaletteSize = 0;
 
+    // 剔除不存在方块ID
     for (std::size_t Type = 0; Type < BlockCounts.size(); ++Type) {
         if (BlockCounts[Type] == 0) { continue; }
         PaletteIndices[Type]   = PaletteSize;
@@ -152,7 +153,7 @@ std::vector<std::uint8_t> Protocol774::SerializeChunk(const ChunkData& a_Chunk) 
     AppendInt32(Payload, a_Chunk.m_Coordinates.X);
     AppendInt32(Payload, a_Chunk.m_Coordinates.Z);
 
-    AppendHeightmaps(Payload, a_Chunk.GetSurfaceHeights());  //?GetSurfaceHeights 可能要重写
+    AppendHeightmaps(Payload, a_Chunk.GetSurfaceHeights());
 
     std::vector<std::uint8_t> Sections;
     const auto                BiomeId = BiomeIds[static_cast<std::size_t>(a_Chunk.m_UniformBiome)];

@@ -8,11 +8,14 @@
 #include "Protocol/ChunkDataSerializer.h"
 #include "Protocol/PacketEncoding.h"
 #include "Protocol/PlayPacketEncoder.h"
+#include "Protocol/PlayerMovementDecoder.h"
 #include "World/FlatWorld.h"
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -169,7 +172,8 @@ Protocol::Protocol(int a_Socket, std::string a_StatusResponse, std::shared_ptr<c
     : m_Socket(a_Socket),
       m_State(State::Handshaking),
       m_StatusResponse(std::move(a_StatusResponse)),
-      m_ConfigurationData(std::move(a_ConfigurationData)) {}
+      m_ConfigurationData(std::move(a_ConfigurationData)),
+      m_Session() {}
 
 Protocol::~Protocol() {
     if (m_Socket >= 0) { close(m_Socket); }
@@ -188,7 +192,12 @@ bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::ti
             if (!SendPacket(Protocol774::BuildKeepAlivePayload(Id))) { return false; }
             a_KeepAlive.PendingId = Id;
             a_KeepAlive.Deadline  = Clock::now() + KeepAliveResponseTimeout;
-            continue;
+            continue;  // 操作完刷新时间
+        }
+
+        if (Now >= m_Session.ChunkBatches.NextBatchTime()) {
+            if (!SendChunkBatch(Now)) { return false; }
+            continue;  // 操作完刷新时间
         }
 
         const auto BytesRead = recv(m_Socket, a_Data, a_Size, MSG_DONTWAIT);
@@ -197,7 +206,7 @@ bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::ti
             if (a_PacketDeadline == Clock::time_point::max()) { a_PacketDeadline = Now + PlayPacketReadTimeout; }
             a_Data += BytesRead;
             a_Size -= static_cast<std::size_t>(BytesRead);
-            continue;
+            continue;  // 操作完刷新时间
         }
         if (BytesRead == 0 /*TCP读到EOF*/) { return false; }
         if (errno == EINTR) { continue; }
@@ -205,7 +214,7 @@ bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::ti
 
         // BytesRead == -1
 
-        const auto WakeTime = std::min(a_PacketDeadline, a_KeepAlive.Deadline);
+        const auto WakeTime = std::min({a_PacketDeadline, a_KeepAlive.Deadline, m_Session.ChunkBatches.NextBatchTime()});
         const auto WaitTime = std::chrono::ceil<std::chrono::milliseconds>(WakeTime - Clock::now());
         if (WaitTime.count() <= 0) { continue; }
 
@@ -441,7 +450,9 @@ void Protocol::HandleLogin() {
     // Login Success 后客户端会发送 Login Acknowledged。
     if (!ReadPacket(Packet) || !IsLoginAcknowledged(Packet)) { return; }
 
-    m_State = State::Configuration;
+    m_Session.Username   = std::move(Username);
+    m_Session.PlayerUUID = PlayerUUID;
+    m_State              = State::Configuration;
 }
 
 void Protocol::HandleConfiguration() {
@@ -490,60 +501,98 @@ void Protocol::HandleConfiguration() {
 }
 
 void Protocol::HandlePlay() {
-    if (!SendPlayInitialization() || !SendInitialChunks()) { return; }
+    if (!SendPlayInitialization() || !UpdateChunkView(FlatWorld::SpawnChunk)) { return; }
     RunPlayLoop();
 }
 
 bool Protocol::SendPlayInitialization() {
     // 水平坐标加半格，让玩家出现在出生方块的中心。
-    constexpr auto PlayerX = FlatWorld::SpawnX + 0.5;
-    constexpr auto PlayerZ = FlatWorld::SpawnZ + 0.5;
+    m_Session.Pose              = {FlatWorld::SpawnX + 0.5, FlatWorld::SpawnY, FlatWorld::SpawnZ + 0.5};
+    m_Session.PendingTeleportId = InitialTeleportId;
+    const auto& Pose            = m_Session.Pose;
 
     return SendPacket(Protocol774::BuildPlayLoginPayload(static_cast<std::uint32_t>(ViewDistance))) &&
-           SendPacket(Protocol774::BuildPlayerPositionPayload(InitialTeleportId, PlayerX, FlatWorld::SpawnY, PlayerZ)) &&
+           SendPacket(Protocol774::BuildPlayerPositionPayload(*m_Session.PendingTeleportId, Pose.X, Pose.Y, Pose.Z)) &&
            SendPacket(Protocol774::BuildSpawnPositionPayload(FlatWorld::SpawnX, FlatWorld::SpawnY, FlatWorld::SpawnZ)) &&
-           SendPacket(Protocol774::BuildStartWaitingForLevelChunksPayload()) &&
-           SendPacket(Protocol774::BuildViewPositionPayload(FlatWorld::SpawnChunk.X, FlatWorld::SpawnChunk.Z));
+           SendPacket(Protocol774::BuildStartWaitingForLevelChunksPayload());
 }
 
-bool Protocol::SendInitialChunks() {
-    // 先准备中心出生区块，再按 z/x 顺序补齐视距内的空区块。
-    std::vector<ChunkCoordinates> InitialChunks;
+bool Protocol::UpdateChunkView(ChunkCoordinates a_Center) {
+    if (!SendPacket(Protocol774::BuildViewPositionPayload(a_Center.X, a_Center.Z))) { return false; }
+
+    // 优先考虑中心，再按 Z、X 顺序补齐视区。
     constexpr auto                ChunkDiameter = ViewDistance * 2 + 1;
+    std::vector<ChunkCoordinates> VisibleChunks;
 
-    InitialChunks.reserve(static_cast<std::size_t>(ChunkDiameter * ChunkDiameter));
+    VisibleChunks.reserve(static_cast<std::size_t>(ChunkDiameter * ChunkDiameter));
+    VisibleChunks.push_back(a_Center);
 
-    InitialChunks.push_back(FlatWorld::SpawnChunk);
     for (std::int32_t OffsetZ = -ViewDistance; OffsetZ <= ViewDistance; ++OffsetZ) {
         for (std::int32_t OffsetX = -ViewDistance; OffsetX <= ViewDistance; ++OffsetX) {
-            const ChunkCoordinates Coordinates{FlatWorld::SpawnChunk.X + OffsetX, FlatWorld::SpawnChunk.Z + OffsetZ};
+            const ChunkCoordinates Coordinates{a_Center.X + OffsetX, a_Center.Z + OffsetZ};
 
-            if (Coordinates == FlatWorld::SpawnChunk) { continue; }
-            InitialChunks.push_back(Coordinates);
+            if (Coordinates == a_Center) { continue; }
+            VisibleChunks.push_back(Coordinates);
         }
     }
 
-    // 控制每个批次的区块数，客户端会在批次完成后反馈期望的批次大小。
-    //! 暂时还未实现根据客户端期望返回批次
-    constexpr std::size_t ChunkBatchSize  = 9;
-    const auto            ChunkBatchStart = Protocol774::BuildChunkBatchStartPayload();
-
-    for (std::size_t BatchBegin = 0; BatchBegin < InitialChunks.size(); BatchBegin += ChunkBatchSize) {
-        if (!SendPacket(ChunkBatchStart)) { return false; }
-
-        const auto BatchEnd = std::min(BatchBegin + ChunkBatchSize, InitialChunks.size());
-
-        for (auto Index = BatchBegin; Index < BatchEnd; ++Index) {
-            const auto Chunk = FlatWorld::GenerateChunk(InitialChunks[Index]);
-
-            if (!SendPacket(Protocol774::SerializeChunk(Chunk))) { return false; }
-        }
-
-        const auto ChunkCount = static_cast<std::uint32_t>(BatchEnd - BatchBegin);
-
-        if (!SendPacket(Protocol774::BuildChunkBatchFinishedPayload(ChunkCount))) { return false; }
+    // 卸载超出范围的区块
+    for (const auto& Chunk : m_Session.SentChunks) {
+        if (std::ranges::find(VisibleChunks, Chunk) != VisibleChunks.end()) { continue; }
+        if (!SendPacket(Protocol774::BuildUnloadChunkPayload(Chunk.X, Chunk.Z))) { return false; }
     }
+
+    // 用最新视区重建待发队列，离开视区的未发送区块直接丢弃。
+    std::erase_if(m_Session.SentChunks, [&](const auto& Chunk) { return std::ranges::find(VisibleChunks, Chunk) == VisibleChunks.end(); });
+    std::erase_if(VisibleChunks, [&](const auto& Chunk) { return std::ranges::find(m_Session.SentChunks, Chunk) != m_Session.SentChunks.end(); });
+
+    m_Session.ChunkBatches.SetPendingChunks(std::move(VisibleChunks));
+    m_Session.ViewCenter = a_Center;
     return true;
+}
+
+bool Protocol::SendChunkBatch(Clock::time_point a_StartedAt) {
+    const auto Chunks = m_Session.ChunkBatches.DueBatch(a_StartedAt);
+    if (Chunks.empty()) { return true; }
+    if (!SendPacket(Protocol774::BuildChunkBatchStartPayload())) { return false; }
+
+    for (const auto& Coordinates : Chunks) {
+        const auto Chunk = FlatWorld::GenerateChunk(Coordinates);
+        if (!SendPacket(Protocol774::SerializeChunk(Chunk))) { return false; }
+        m_Session.SentChunks.push_back(Coordinates);
+    }
+    if (!SendPacket(Protocol774::BuildChunkBatchFinishedPayload(static_cast<std::uint32_t>(Chunks.size())))) { return false; }
+
+    m_Session.ChunkBatches.MarkBatchSent(Chunks.size(), a_StartedAt);
+    return true;
+}
+
+bool Protocol::HandleChunkBatchReceived(std::span<const std::uint8_t> a_Payload) {
+    if (a_Payload.size() != sizeof(std::uint32_t)) { return false; }
+
+    std::uint32_t Bits = 0;
+    for (const auto Byte : a_Payload) { Bits = (Bits << 8) | Byte; }
+    const auto DesiredChunksPerTick = std::bit_cast<float>(Bits);
+    if (!std::isfinite(DesiredChunksPerTick) || (DesiredChunksPerTick <= 0.0F)) { return false; }
+
+    m_Session.ChunkBatches.Acknowledge(DesiredChunksPerTick);
+    return true;
+}
+
+bool Protocol::HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload) {
+    const auto Pose = Protocol774::DecodePlayerMovement(a_PacketId, a_Payload, m_Session.Pose);
+    if (Pose == std::nullopt) { return false; }
+    if (m_Session.PendingTeleportId) { return true; }
+
+    m_Session.Pose = *Pose;
+
+    // 先向下取整到方块坐标，再换算为区块坐标，让 -0.1 落在区块 -1。
+    constexpr auto         ChunkSize = static_cast<double>(ChunkData::SectionSize);
+    const ChunkCoordinates Center{
+        static_cast<std::int32_t>(std::floor(std::floor(Pose->X) / ChunkSize)),
+        static_cast<std::int32_t>(std::floor(std::floor(Pose->Z) / ChunkSize)),
+    };
+    return (Center == m_Session.ViewCenter) || UpdateChunkView(Center);
 }
 
 void Protocol::RunPlayLoop() {
@@ -557,10 +606,13 @@ void Protocol::RunPlayLoop() {
         if (!ReadVarInt(Packet, Offset, PacketId)) { return; }
 
         if (PacketId == ServerboundTeleportConfirm) {
-            // 确认包中的传送 ID 必须与进服时发送的 ID 一致，且包中不能包含额外数据。
+            // 只有确认当前待处理的传送，才开始接受移动更新。
             std::uint32_t TeleportId = 0;
 
-            if (!ReadVarInt(Packet, Offset, TeleportId) || (TeleportId != InitialTeleportId) || (Offset != Packet.size())) { return; }
+            if (!ReadVarInt(Packet, Offset, TeleportId) || (Offset != Packet.size()) || (m_Session.PendingTeleportId != TeleportId)) { return; }
+            m_Session.PendingTeleportId.reset();
+        } else if ((PacketId >= Protocol774::ServerboundMovePlayerPosition) && (PacketId <= Protocol774::ServerboundMovePlayerStatusOnly)) {
+            if (!HandlePlayerMovement(PacketId, std::span<const std::uint8_t>(Packet).subspan(Offset))) { return; }
         } else if (PacketId == ServerboundKeepAlive) {
             // 只有收到预期心跳 ID 时才重新安排下一次心跳。
             if ((Packet.size() != Offset + sizeof(std::uint64_t)) || !KeepAlive.PendingId) { continue; }
@@ -574,9 +626,9 @@ void Protocol::RunPlayLoop() {
                 KeepAlive.PendingId.reset();
                 KeepAlive.Deadline = Now + KeepAliveInterval;
             }
-        } else if ((PacketId == ServerboundChunkBatchReceived) && (Packet.size() != Offset + sizeof(float))) {
-            // 区块批次接收反馈包必须严格包含一个浮点数载荷。
-            return;
+        } else if (PacketId == ServerboundChunkBatchReceived) {
+            // 客户端发给服务端的区块批次确认包，接下来希望按每Tick X 个区块的速率发送
+            if (!HandleChunkBatchReceived(std::span<const std::uint8_t>(Packet).subspan(Offset))) { return; }
         } else if ((PacketId == ServerboundPlayerLoaded) && (Offset != Packet.size())) {
             // 玩家加载完成包不应携带额外数据。
             return;

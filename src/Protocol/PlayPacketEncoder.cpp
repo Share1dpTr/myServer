@@ -15,6 +15,7 @@ using PacketEncoding::AppendVarInt;
 
 constexpr std::uint32_t ClientboundChunkBatchFinished = 0x0b;
 constexpr std::uint32_t ClientboundChunkBatchStart    = 0x0c;
+constexpr std::uint32_t ClientboundUnloadChunk        = 0x25;
 constexpr std::uint32_t ClientboundGameEvent          = 0x26;
 constexpr std::uint32_t ClientboundKeepAlive          = 0x2b;
 constexpr std::uint32_t ClientboundLogin              = 0x30;
@@ -102,6 +103,15 @@ std::vector<std::uint8_t> BuildViewPositionPayload(std::int32_t a_ChunkX, std::i
     AppendVarInt(Payload, ClientboundUpdateViewPosition);
     AppendVarInt(Payload, static_cast<std::uint32_t>(a_ChunkX));
     AppendVarInt(Payload, static_cast<std::uint32_t>(a_ChunkZ));
+    return Payload;
+}
+
+std::vector<std::uint8_t> BuildUnloadChunkPayload(std::int32_t a_ChunkX, std::int32_t a_ChunkZ) {
+    std::vector<std::uint8_t> Payload;
+    AppendVarInt(Payload, ClientboundUnloadChunk);
+    // 卸载区块包在网络上先写 Z，再写 X。
+    AppendInt32(Payload, a_ChunkZ);
+    AppendInt32(Payload, a_ChunkX);
     return Payload;
 }
 

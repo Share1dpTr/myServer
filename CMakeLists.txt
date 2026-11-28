@@ -7,8 +7,10 @@ add_executable(myServer
 	src/main.cpp
 	src/ConfigurationData.cpp
 	src/Protocol.cpp
+	src/Protocol/ChunkBatchScheduler.cpp
 	src/Protocol/ChunkDataSerializer.cpp
 	src/Protocol/PlayPacketEncoder.cpp
+	src/Protocol/PlayerMovementDecoder.cpp
 	src/Server.cpp
 	src/World/ChunkData.cpp
 	src/World/FlatWorld.cpp

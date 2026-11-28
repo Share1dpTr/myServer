@@ -34,7 +34,7 @@ struct ChunkData {
 
     ChunkCoordinates                            m_Coordinates;
     // X varies fastest, then Z, then Y starting at MinY.
-    std::array<BlockType, Height * ColumnCount> Blocks{};
+    std::array<BlockType, Height * ColumnCount> m_Blocks{};
     Biome                                       m_UniformBiome  = Biome::Plains;
     std::uint8_t                                m_SkyLightLevel = 15;  // Uniform sky light level in [0, 15].
 
@@ -45,7 +45,7 @@ struct ChunkData {
      * @return 包含 BlocksPerSection 个方块的视图，使用期间当前 ChunkData 对象必须存活。
      */
     std::span<const BlockType, BlocksPerSection> GetSection(std::size_t a_Index) const {
-        return std::span<const BlockType, BlocksPerSection>(Blocks.data() + a_Index * BlocksPerSection, BlocksPerSection);
+        return std::span<const BlockType, BlocksPerSection>(m_Blocks.data() + a_Index * BlocksPerSection, BlocksPerSection);
     }
 
     // Each value measures the height above MinY, with zero for an empty column.

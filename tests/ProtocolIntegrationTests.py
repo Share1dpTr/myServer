@@ -239,6 +239,60 @@ class ProtocolIntegrationTests(unittest.TestCase):
         self.assertEqual(read_packet(connection), self.configuration_packets[0])
         self.assertEqual(read_packet(connection), self.configuration_packets[1])
 
+    def _enter_play(self, connection):
+        connection.sendall(make_handshake(self.port, next_state=2))
+        connection.sendall(frame(b"\x00" + encode_string("Alex") + bytes(16)))
+        self.assertEqual(read_packet(connection)[0], 0x02)
+        connection.sendall(frame(b"\x03"))
+        self._read_configuration_start(connection)
+        connection.sendall(frame(make_known_pack_packet(0x07, [])))
+        for expected_packet in self.configuration_packets[2:]:
+            self.assertEqual(read_packet(connection), expected_packet)
+        connection.sendall(frame(b"\x03"))
+
+    def _read_chunk_batch(self, connection, count):
+        self.assertEqual(read_packet(connection), b"\x0c")
+        packets = [read_packet(connection) for _ in range(count)]
+        self.assertEqual([packet[0] for packet in packets], [0x2C] * count)
+        self.assertEqual(read_packet(connection), b"\x0b" + encode_varint(count))
+        return packets
+
+    def _acknowledge_chunk_batch(self, connection, chunks_per_tick):
+        connection.sendall(frame(b"\x0a" + struct.pack(">f", chunks_per_tick)))
+
+    def _read_chunk_view_change(self, connection, old_center, new_center, expected_chunk_data):
+        def visible_chunks(center):
+            x, z = center
+            return {(cx, cz) for cx in range(x - 2, x + 3) for cz in range(z - 2, z + 3)}
+
+        old_chunks = visible_chunks(old_center)
+        new_chunks = visible_chunks(new_center)
+        expected_unloaded = old_chunks - new_chunks
+        expected_loaded = new_chunks - old_chunks
+
+        packet = read_packet(connection)
+        self.assertEqual(packet[0], 0x5C)
+        x, offset = decode_varint(packet, 1)
+        z, offset = decode_varint(packet, offset)
+        self.assertEqual((x, z), tuple(value & 0xFFFFFFFF for value in new_center))
+        self.assertEqual(offset, len(packet))
+
+        unloaded = set()
+        for _ in expected_unloaded:
+            packet = read_packet(connection)
+            self.assertEqual(packet[0], 0x25)
+            z, x = struct.unpack(">ii", packet[1:])
+            unloaded.add((x, z))
+        self.assertEqual(unloaded, expected_unloaded)
+
+        loaded = set()
+        for packet in self._read_chunk_batch(connection, len(expected_loaded)):
+            coordinates = struct.unpack_from(">ii", packet, 1)
+            loaded.add(coordinates)
+            self.assertEqual(extract_chunk_data(packet), expected_chunk_data, f"Terrain at {coordinates}")
+        self.assertEqual(loaded, expected_loaded)
+        self._acknowledge_chunk_batch(connection, 9.0)
+
     def test_status_response_includes_protocol_players_and_icon(self):
         with self._connect() as connection:
             handshake = make_handshake(self.port, next_state=1)
@@ -313,15 +367,10 @@ class ProtocolIntegrationTests(unittest.TestCase):
             view_distance = 2
             chunk_diameter = view_distance * 2 + 1
             chunk_count = chunk_diameter * chunk_diameter
-            chunk_batch_size = 9
-            batch_sizes = [
-                min(chunk_batch_size, chunk_count - offset)
-                for offset in range(0, chunk_count, chunk_batch_size)
-            ]
-            play_packets = [read_packet(connection) for _ in range(5 + chunk_count + 2 * len(batch_sizes))]
             play_started = time.monotonic()
+            play_packets = [read_packet(connection) for _ in range(5)]
             play_packet_ids = [decode_varint(packet)[0] for packet in play_packets]
-            self.assertEqual(play_packet_ids[:5], [0x30, 0x46, 0x5F, 0x26, 0x5C])
+            self.assertEqual(play_packet_ids, [0x30, 0x46, 0x5F, 0x26, 0x5C])
             # Start Waiting for Level Chunks before the first chunk batch.
             self.assertEqual(play_packets[3], b"\x26\x0d\x00\x00\x00\x00")
             self.assertEqual(struct.unpack_from(">i", play_packets[0], 1)[0], 1)
@@ -338,19 +387,16 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 ["minecraft:overworld", "minecraft:the_end", "minecraft:the_nether"],
             )
 
-            chunk_packets = []
-            packet_offset = 5
-            for expected_batch_size in batch_sizes:
-                self.assertEqual(play_packet_ids[packet_offset], 0x0C)
-                packet_offset += 1
-                chunk_packets.extend(play_packets[packet_offset : packet_offset + expected_batch_size])
-                self.assertEqual(play_packet_ids[packet_offset : packet_offset + expected_batch_size], [0x2C] * expected_batch_size)
-                packet_offset += expected_batch_size
-                self.assertEqual(play_packet_ids[packet_offset], 0x0B)
-                batch_size, batch_offset = decode_varint(play_packets[packet_offset], 1)
-                self.assertEqual((batch_size, batch_offset), (expected_batch_size, len(play_packets[packet_offset])))
-                packet_offset += 1
-            self.assertEqual(packet_offset, len(play_packets))
+            chunk_packets = self._read_chunk_batch(connection, 9)
+            connection.settimeout(0.2)
+            with self.assertRaises(socket.timeout):
+                connection.recv(1, socket.MSG_PEEK)
+            connection.settimeout(3)
+
+            for expected_batch_size in (4, 4, 4, 4):
+                self._acknowledge_chunk_batch(connection, 4.0)
+                chunk_packets.extend(self._read_chunk_batch(connection, expected_batch_size))
+            self._acknowledge_chunk_batch(connection, 9.0)
 
             chunk_coordinates = [struct.unpack_from(">ii", packet, 1) for packet in chunk_packets]
             expected_coordinates = {
@@ -364,28 +410,6 @@ class ProtocolIntegrationTests(unittest.TestCase):
             chunk_packet = next(
                 packet for packet, coordinates in zip(chunk_packets, chunk_coordinates) if coordinates == (0, 0)
             )
-            neighbor_chunk_packet = next(
-                packet for packet, coordinates in zip(chunk_packets, chunk_coordinates) if coordinates == (-2, -2)
-            )
-            neighbor_chunk_data = extract_chunk_data(neighbor_chunk_packet)
-            neighbor_section_offset = 0
-            for _ in range(8):
-                block_count = struct.unpack_from(">h", neighbor_chunk_data, neighbor_section_offset)[0]
-                neighbor_section_offset += 2
-                block_bits = neighbor_chunk_data[neighbor_section_offset]
-                neighbor_section_offset += 1
-                self.assertEqual((block_count, block_bits), (0, 0))
-                block_palette, neighbor_section_offset = decode_varint(
-                    neighbor_chunk_data, neighbor_section_offset
-                )
-                self.assertEqual(block_palette, 0)
-                biome_bits = neighbor_chunk_data[neighbor_section_offset]
-                neighbor_section_offset += 1
-                biome_value, neighbor_section_offset = decode_varint(
-                    neighbor_chunk_data, neighbor_section_offset
-                )
-                self.assertEqual((biome_bits, biome_value), (0, 40))
-
             offset = 9
             heightmap_count, offset = decode_varint(chunk_packet, offset)
             self.assertEqual(heightmap_count, 3)
@@ -431,10 +455,15 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 if section_index == 7:
                     self.assertEqual(block_count, 768)
                     self.assertEqual(block_palette, [0, 8, 10])
+                    self.assertEqual(packed_blocks[:-48], (0,) * 208)
+                    self.assertEqual(packed_blocks[-48:-16], (0x2222222222222222,) * 32)
                     self.assertEqual(packed_blocks[-16:], (0x1111111111111111,) * 16)
                 else:
                     self.assertEqual((block_count, block_palette), (0, [0]))
             self.assertEqual(section_offset, len(chunk_data))
+
+            for packet, coordinates in zip(chunk_packets, chunk_coordinates):
+                self.assertEqual(extract_chunk_data(packet), chunk_data, f"Terrain at {coordinates}")
 
             block_entity_count, offset = decode_varint(chunk_packet, offset)
             self.assertEqual(block_entity_count, 0)
@@ -460,12 +489,28 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self.assertEqual(block_light_count, 0)
             self.assertEqual(offset, len(chunk_packet))
 
-            connection.sendall(frame(b"\x00\x01"))  # Teleport Confirm.
-            connection.sendall(frame(b"\x2b"))  # Player Loaded.
-            time.sleep(1.2)
+            # Moves received before the initial teleport is confirmed must not change the view.
+            connection.sendall(frame(b"\x1d" + struct.pack(">dddB", 16.0, 64.0, 0.5, 1)))
             connection.settimeout(0.2)
             with self.assertRaises(socket.timeout):
                 connection.recv(1, socket.MSG_PEEK)
+
+            connection.sendall(frame(b"\x00\x01"))  # Teleport Confirm.
+            connection.sendall(frame(b"\x2b"))  # Player Loaded.
+            connection.sendall(frame(b"\x1f" + struct.pack(">ffB", 90.0, 15.0, 1)))
+            connection.sendall(frame(b"\x20\x03"))
+            connection.sendall(frame(b"\x1d" + struct.pack(">dddB", 15.9, 64.0, 0.5, 1)))
+            connection.settimeout(0.2)
+            with self.assertRaises(socket.timeout):
+                connection.recv(1, socket.MSG_PEEK)
+
+            connection.settimeout(3)
+            connection.sendall(frame(b"\x1d" + struct.pack(">dddB", 16.0, 64.0, 0.5, 1)))
+            self._read_chunk_view_change(connection, (0, 0), (1, 0), chunk_data)
+            connection.sendall(frame(b"\x1e" + struct.pack(">dddffB", 15.9, 64.0, 0.5, 45.0, 5.0, 1)))
+            self._read_chunk_view_change(connection, (1, 0), (0, 0), chunk_data)
+            connection.sendall(frame(b"\x1d" + struct.pack(">dddB", 0.5, 64.0, -0.1, 1)))
+            self._read_chunk_view_change(connection, (0, 0), (0, -1), chunk_data)
 
             # Leave a Chunk Batch Received packet incomplete across the first heartbeat.
             chunk_ack = frame(b"\x0a" + struct.pack(">f", 4.0))
@@ -494,6 +539,50 @@ class ProtocolIntegrationTests(unittest.TestCase):
             connection.sendall(b"\x80")
             connection.settimeout(4.5)
             self.assertEqual(connection.recv(1), b"")
+
+    def test_play_rejects_nonfinite_movement(self):
+        with self._connect() as connection:
+            self._enter_play(connection)
+            for _ in range(5):
+                read_packet(connection)
+            self._read_chunk_batch(connection, 9)
+            connection.sendall(frame(b"\x00\x01"))
+            connection.sendall(frame(b"\x1d" + struct.pack(">dddB", float("nan"), 64.0, 0.5, 1)))
+            self.assertEqual(connection.recv(1), b"")
+
+    def test_chunk_batches_drop_pending_chunks_outside_new_view(self):
+        with self._connect() as connection:
+            self._enter_play(connection)
+            for _ in range(5):
+                read_packet(connection)
+            first_batch = self._read_chunk_batch(connection, 9)
+            sent = {struct.unpack_from(">ii", packet, 1) for packet in first_batch}
+
+            connection.sendall(frame(b"\x00\x01"))
+            connection.sendall(frame(b"\x1d" + struct.pack(">dddB", 160.0, 64.0, 0.5, 1)))
+            self.assertEqual(read_packet(connection), b"\x5c\x0a\x00")
+            unloaded = set()
+            for _ in sent:
+                packet = read_packet(connection)
+                self.assertEqual(packet[0], 0x25)
+                z, x = struct.unpack(">ii", packet[1:])
+                unloaded.add((x, z))
+            self.assertEqual(unloaded, sent)
+
+            connection.settimeout(0.1)
+            with self.assertRaises(socket.timeout):
+                connection.recv(1, socket.MSG_PEEK)
+            connection.settimeout(3)
+
+            # A fractional rate still sends a batch when the connection is idle.
+            self._acknowledge_chunk_batch(connection, 0.25)
+            first_new_chunk, = self._read_chunk_batch(connection, 1)
+            self.assertEqual(struct.unpack_from(">ii", first_new_chunk, 1), (10, 0))
+            received = {(10, 0)}
+            for count in (9, 9, 6):
+                self._acknowledge_chunk_batch(connection, 9.0)
+                received.update(struct.unpack_from(">ii", packet, 1) for packet in self._read_chunk_batch(connection, count))
+            self.assertEqual(received, {(x, z) for x in range(8, 13) for z in range(-2, 3)})
 
     def test_configuration_rejects_unoffered_known_pack(self):
         username = b"Alex"

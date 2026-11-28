@@ -4,11 +4,15 @@
 
 #pragma once
 
+#include "ClientSession.h"
+
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -83,11 +87,15 @@ class Protocol {
     // 初始化最小世界，并保持 Play 阶段连接。
     void HandlePlay();
     bool SendPlayInitialization();
-    bool SendInitialChunks();
+    bool UpdateChunkView(ChunkCoordinates a_Center);
+    bool SendChunkBatch(std::chrono::steady_clock::time_point a_StartedAt);
+    bool HandleChunkBatchReceived(std::span<const std::uint8_t> a_Payload);
+    bool HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload);
     void RunPlayLoop();
 
     int                                      m_Socket;
     State                                    m_State;
     std::string                              m_StatusResponse;
     std::shared_ptr<const ConfigurationData> m_ConfigurationData;
+    ClientSession                            m_Session;
 };

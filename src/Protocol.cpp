@@ -67,7 +67,6 @@ constexpr std::uint32_t ServerboundChunkBatchReceived = 0x0a;
 constexpr std::uint32_t ServerboundKeepAlive          = 0x1b;
 constexpr std::uint32_t ServerboundPlayerLoaded       = 0x2b;
 
-constexpr std::int32_t  ViewDistance      = 8;  // 初始视距，以区块为单位。
 constexpr std::uint32_t InitialTeleportId = 1;
 
 using Clock                             = std::chrono::steady_clock;
@@ -152,12 +151,14 @@ Protocol::~Protocol() {
 
 bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::time_point& a_PacketDeadline, KeepAliveState& a_KeepAlive) {
     // 发送新批次后会返回循环顶部，重新读取确认截止时间。
-    const auto& ChunkBatches = m_Session.ChunkBatches;
+
+    const auto& View = m_Session.View;
+
     while (true) {
         const auto Now = Clock::now();
         if (Now >= a_PacketDeadline) { return false; }
 
-        const auto ChunkAckDeadline = ChunkBatches.AcknowledgmentDeadline();
+        const auto ChunkAckDeadline = View.AcknowledgmentDeadline();
         if (Now >= ChunkAckDeadline) {
             std::cerr << "Chunk batch acknowledgment timed out for " << m_Session.Username << '\n';
             return false;
@@ -175,7 +176,7 @@ bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::ti
             continue;  // 操作完刷新时间
         }
 
-        const auto NextBatchTime = ChunkBatches.NextBatchTime();
+        const auto NextBatchTime = View.NextBatchTime();
         if (Now >= NextBatchTime) {
             if (!SendChunkBatch(Now)) { return false; }
             continue;  // 操作完刷新时间
@@ -470,7 +471,7 @@ bool Protocol::SendPlayInitialization() {
     m_Session.PendingTeleportId = InitialTeleportId;
     const auto& Pose            = m_Session.Pose;
 
-    return SendPacket(Protocol774::BuildPlayLoginPayload(static_cast<std::uint32_t>(ViewDistance))) &&
+    return SendPacket(Protocol774::BuildPlayLoginPayload(static_cast<std::uint32_t>(ChunkView::ViewDistance))) &&
            SendPacket(Protocol774::BuildCreativeAbilitiesPayload()) &&
            SendPacket(Protocol774::BuildPlayerPositionPayload(*m_Session.PendingTeleportId, Pose.X, Pose.Y, Pose.Z)) &&
            SendPacket(Protocol774::BuildSpawnPositionPayload(FlatWorld::SpawnX, FlatWorld::SpawnY, FlatWorld::SpawnZ)) &&
@@ -480,50 +481,25 @@ bool Protocol::SendPlayInitialization() {
 bool Protocol::UpdateChunkView(ChunkCoordinates a_Center) {
     if (!SendPacket(Protocol774::BuildViewPositionPayload(a_Center.X, a_Center.Z))) { return false; }
 
-    // 优先考虑中心，再按 Z、X 顺序补齐视区。
-    constexpr auto                ChunkDiameter = ViewDistance * 2 + 1;
-    std::vector<ChunkCoordinates> VisibleChunks;
-
-    VisibleChunks.reserve(static_cast<std::size_t>(ChunkDiameter * ChunkDiameter));
-    VisibleChunks.push_back(a_Center);
-
-    for (std::int32_t OffsetZ = -ViewDistance; OffsetZ <= ViewDistance; ++OffsetZ) {
-        for (std::int32_t OffsetX = -ViewDistance; OffsetX <= ViewDistance; ++OffsetX) {
-            const ChunkCoordinates Coordinates{a_Center.X + OffsetX, a_Center.Z + OffsetZ};
-
-            if (Coordinates == a_Center) { continue; }
-            VisibleChunks.push_back(Coordinates);
-        }
-    }
-
-    // 卸载超出范围的区块
-    for (const auto& Chunk : m_Session.SentChunks) {
-        if (std::ranges::find(VisibleChunks, Chunk) != VisibleChunks.end()) { continue; }
+    for (const auto& Chunk : m_Session.View.MoveCenter(a_Center)) {
         if (!SendPacket(Protocol774::BuildUnloadChunkPayload(Chunk.X, Chunk.Z))) { return false; }
     }
-
-    // 用最新视区重建待发队列，离开视区的未发送区块直接丢弃。
-    std::erase_if(m_Session.SentChunks, [&](const auto& Chunk) { return std::ranges::find(VisibleChunks, Chunk) == VisibleChunks.end(); });
-    std::erase_if(VisibleChunks, [&](const auto& Chunk) { return std::ranges::find(m_Session.SentChunks, Chunk) != m_Session.SentChunks.end(); });
-
-    m_Session.ChunkBatches.SetPendingChunks(std::move(VisibleChunks));
-    m_Session.ViewCenter = a_Center;
     return true;
 }
 
 bool Protocol::SendChunkBatch(Clock::time_point a_StartedAt) {
-    const auto Chunks = m_Session.ChunkBatches.DueBatch(a_StartedAt);
+    auto&      View   = m_Session.View;
+    const auto Chunks = View.DueBatch(a_StartedAt);
     if (Chunks.empty()) { return true; }
     if (!SendPacket(Protocol774::BuildChunkBatchStartPayload())) { return false; }
 
     for (const auto& Coordinates : Chunks) {
         const auto Chunk = m_World->GetChunkSnapshot(Coordinates);
         if (!SendPacket(Protocol774::SerializeChunk(Chunk))) { return false; }
-        m_Session.SentChunks.push_back(Coordinates);
     }
     if (!SendPacket(Protocol774::BuildChunkBatchFinishedPayload(static_cast<std::uint32_t>(Chunks.size())))) { return false; }
 
-    m_Session.ChunkBatches.MarkBatchSent(Chunks.size(), a_StartedAt, Clock::now());
+    View.MarkBatchSent(Chunks, a_StartedAt, Clock::now());
     return true;
 }
 
@@ -535,7 +511,7 @@ bool Protocol::HandleChunkBatchReceived(std::span<const std::uint8_t> a_Payload)
         return false;
     }
 
-    m_Session.ChunkBatches.Acknowledge(DesiredChunksPerTick);
+    m_Session.View.AcknowledgeBatch(DesiredChunksPerTick);
     return true;
 }
 
@@ -547,7 +523,7 @@ bool Protocol::HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const st
     m_Session.Pose = *Pose;
 
     const auto Center = ChunkFromPosition(Pose->X, Pose->Z);
-    return (Center == m_Session.ViewCenter) || UpdateChunkView(Center);
+    return (m_Session.View.Center() == Center) || UpdateChunkView(Center);
 }
 
 bool Protocol::HandlePlayerAction(std::span<const std::uint8_t> a_Payload) {
@@ -560,7 +536,7 @@ bool Protocol::HandlePlayerAction(std::span<const std::uint8_t> a_Payload) {
     const auto             Position = Action->Position;
     const ChunkCoordinates Chunk{SplitBlockCoordinate(Position.X).Chunk, SplitBlockCoordinate(Position.Z).Chunk};
 
-    if (std::ranges::find(m_Session.SentChunks, Chunk) != m_Session.SentChunks.end()) {
+    if (m_Session.View.HasSentChunk(Chunk)) {
         std::optional<BlockType> State;
         if ((Action->Type == PlayerActionType::StartDestroyBlock) && !m_Session.PendingTeleportId &&
             BlockInteraction::TryBreakBlockInCreative(*m_World, m_Session.Pose, Position)) {

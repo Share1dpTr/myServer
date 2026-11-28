@@ -1,0 +1,51 @@
+#pragma once
+
+#include "../World/ChunkCoordinates.h"
+#include "ChunkBatchScheduler.h"
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <vector>
+
+/** @brief 管理单个连接的视区中心、已发送区块和待发批次。 */
+class ChunkView {
+   public:
+    using Clock = ChunkBatchScheduler::Clock;
+
+    static constexpr std::int32_t ViewDistance = 8;  // 视区在每个水平方向延伸的区块数。
+
+    [[nodiscard]] std::optional<ChunkCoordinates> Center() const;
+    [[nodiscard]] bool                            HasSentChunk(ChunkCoordinates a_Chunk) const;
+
+    /**
+     * @brief 更新视区，保留仍在范围内的已发区块，并重建待发队列。
+     * @pre 中心在两个轴上加减 ViewDistance 后仍在区块坐标的表示范围内。
+     * @return 离开视区且需要通知客户端卸载的区块，按原发送顺序排列。
+     */
+    [[nodiscard]] std::vector<ChunkCoordinates> MoveCenter(ChunkCoordinates a_Center);
+
+    /**
+     * @brief 确认上一批并更新后续发送速率。没有待确认批次时忽略反馈。
+     * @param[in] a_DesiredChunksPerTick 客户端期望每游戏刻接收的区块数，可以是小数。
+     * @pre 调用方已校验速率为有限正数。调度器会将其限制在 0.01～9 之间。
+     */
+    void AcknowledgeBatch(float a_DesiredChunksPerTick);
+
+    [[nodiscard]] Clock::time_point AcknowledgmentDeadline() const;
+    [[nodiscard]] Clock::time_point NextBatchTime() const;
+
+    /** @brief 返回可发送的队首区块。更新视区或登记批次后，该视图失效。 */
+    [[nodiscard]] std::span<const ChunkCoordinates> DueBatch(Clock::time_point a_Now) const;
+
+    /**
+     * @brief 批次结束包发送成功后，将本批区块从待发队列转入已发列表。
+     * @pre a_Chunks 是此次成功发送的非空 DueBatch 视图，且仍然有效。
+     */
+    void MarkBatchSent(std::span<const ChunkCoordinates> a_Chunks, Clock::time_point a_StartedAt, Clock::time_point a_FinishedAt);
+
+   private:
+    std::optional<ChunkCoordinates> m_Center;
+    std::vector<ChunkCoordinates>   m_SentChunks;  // 已发送区块
+    ChunkBatchScheduler             m_Batches;
+};

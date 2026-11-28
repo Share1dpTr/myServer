@@ -431,8 +431,10 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self._acknowledge_chunk_batch(connection, 9.0)
 
             chunk_coordinates = [struct.unpack_from(">ii", packet, 1) for packet in chunk_packets]
-            self.assertEqual(set(chunk_coordinates), expected_coordinates)
-            self.assertEqual(len(chunk_coordinates), chunk_count)
+            expected_order = [(0, 0)] + sorted(
+                expected_coordinates - {(0, 0)}, key=lambda chunk: (chunk[1], chunk[0])
+            )
+            self.assertEqual(chunk_coordinates, expected_order)
 
             chunk_packet = next(
                 packet for packet, coordinates in zip(chunk_packets, chunk_coordinates) if coordinates == (0, 0)
@@ -597,6 +599,11 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 z, x = struct.unpack(">ii", packet[1:])
                 unloaded.add((x, z))
             self.assertEqual(unloaded, sent)
+
+            # The new center is in view, but it is still waiting to be sent.
+            packed = pack_block_position(center_x * 16, 63, 0)
+            connection.sendall(frame(b"\x28\x00" + packed + b"\x01\x01"))
+            self.assertEqual(read_packet(connection), b"\x04\x01")
 
             connection.settimeout(0.1)
             with self.assertRaises(socket.timeout):

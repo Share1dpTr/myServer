@@ -1,6 +1,6 @@
 #pragma once
 
-#include "BlockPositionCodec.h"
+#include "../World/BlockPosition.h"
 
 #include <cstdint>
 #include <optional>

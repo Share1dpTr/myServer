@@ -5,6 +5,7 @@
 #include "Protocol.h"
 
 #include "ConfigurationData.h"
+#include "Game/BlockInteraction.h"
 #include "Protocol/ChunkDataSerializer.h"
 #include "Protocol/PacketDecoding.h"
 #include "Protocol/PacketEncoding.h"
@@ -130,18 +131,6 @@ bool IsValidUsername(std::string_view a_Username) {
         return ((Character >= 'a') && (Character <= 'z')) || ((Character >= 'A') && (Character <= 'Z')) ||
                ((Character >= '0') && (Character <= '9')) || (Character == '_');
     });
-}
-
-bool CanReachBlock(const PlayerPose& a_Pose, Protocol774::BlockPosition a_Block) {
-    constexpr double EyeHeight     = 1.62;
-    constexpr double CreativeReach = 5.0;
-
-    // 取玩家眼睛到目标方块包围盒最近点的距离。
-    const auto DistanceToAxis = [](double a_Eye, double a_BlockStart) { return a_Eye - std::clamp(a_Eye, a_BlockStart, a_BlockStart + 1.0); };
-    const auto Dx             = DistanceToAxis(a_Pose.X, a_Block.X);
-    const auto Dy             = DistanceToAxis(a_Pose.Y + EyeHeight, a_Block.Y);
-    const auto Dz             = DistanceToAxis(a_Pose.Z, a_Block.Z);
-    return (Dx * Dx + Dy * Dy + Dz * Dz) <= CreativeReach * CreativeReach;
 }
 
 }  // namespace
@@ -573,10 +562,8 @@ bool Protocol::HandlePlayerAction(std::span<const std::uint8_t> a_Payload) {
 
     if (std::ranges::find(m_Session.SentChunks, Chunk) != m_Session.SentChunks.end()) {
         std::optional<BlockType> State;
-        const bool               CanBreak =
-            (Action->Type == PlayerActionType::StartDestroyBlock) && !m_Session.PendingTeleportId && CanReachBlock(m_Session.Pose, Position);
-
-        if (CanBreak && m_World->SetBlock(Position.X, Position.Y, Position.Z, BlockType::Air)) {
+        if ((Action->Type == PlayerActionType::StartDestroyBlock) && !m_Session.PendingTeleportId &&
+            BlockInteraction::TryBreakBlockInCreative(*m_World, m_Session.Pose, Position)) {
             State = BlockType::Air;
         } else {
             State = m_World->GetBlock(Position.X, Position.Y, Position.Z);

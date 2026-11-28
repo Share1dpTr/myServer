@@ -27,11 +27,34 @@ struct ChunkData {
 
     using Heightmap = std::array<std::uint16_t, ColumnCount>;
 
-    ChunkCoordinates                            m_Coordinates;
-    // X varies fastest, then Z, then Y starting at MinY.
-    std::array<BlockType, Height * ColumnCount> m_Blocks{};
-    Biome                                       m_UniformBiome  = Biome::Plains;
-    std::uint8_t                                m_SkyLightLevel = 15;  // Uniform sky light level in [0, 15].
+    explicit ChunkData(ChunkCoordinates a_Coordinates) : m_Coordinates(a_Coordinates) {}
+
+    ChunkCoordinates m_Coordinates;
+    Biome            m_UniformBiome  = Biome::Plains;
+    std::uint8_t     m_SkyLightLevel = 15;  // Uniform sky light level in [0, 15].
+
+    /** @brief 判断世界 Y 坐标是否位于区块的高度范围内。 */
+    static constexpr bool IsValidY(std::int32_t a_Y) {
+        return (a_Y >= MinY) && (a_Y < MinY + static_cast<std::int32_t>(Height));
+    }
+
+    /**
+     * @brief 读取区块内的方块，X 和 Z 为区块内坐标，Y 为世界坐标。
+     * @pre X 和 Z 在 [0, SectionSize) 内，Y 必须通过 IsValidY 检查。
+     */
+    BlockType GetBlock(std::int32_t a_LocalX, std::int32_t a_Y, std::int32_t a_LocalZ) const;
+
+    /**
+     * @brief 写入区块内的方块，X 和 Z 为区块内坐标，Y 为世界坐标。
+     * @pre X 和 Z 在 [0, SectionSize) 内，Y 必须通过 IsValidY 检查。
+     */
+    void SetBlock(std::int32_t a_LocalX, std::int32_t a_Y, std::int32_t a_LocalZ, BlockType a_Block);
+
+    /**
+     * @brief 将指定世界 Y 坐标上的整层方块设为同一类型。
+     * @pre Y 必须通过 IsValidY 检查。
+     */
+    void FillLayer(std::int32_t a_Y, BlockType a_Block);
 
     /**
      * @brief 获取指定区块段的只读方块视图，无需复制方块数据。
@@ -45,4 +68,10 @@ struct ChunkData {
 
     // Each value measures the height above MinY, with zero for an empty column.
     Heightmap GetSurfaceHeights() const;
+
+   private:
+    static std::size_t BlockIndex(std::int32_t a_LocalX, std::int32_t a_Y, std::int32_t a_LocalZ);
+
+    // X 变化最快，其次是 Z，最后是从 MinY 开始的 Y。
+    std::array<BlockType, Height * ColumnCount> m_Blocks{};
 };

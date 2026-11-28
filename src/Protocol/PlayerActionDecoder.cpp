@@ -1,5 +1,6 @@
 #include "PlayerActionDecoder.h"
 
+#include "BlockPositionCodec.h"
 #include "PacketDecoding.h"
 
 #include <cstddef>

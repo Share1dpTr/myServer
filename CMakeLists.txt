@@ -6,6 +6,7 @@ find_package(Threads REQUIRED)
 add_executable(myServer
 	src/main.cpp
 	src/ConfigurationData.cpp
+	src/Game/BlockInteraction.cpp
 	src/Protocol.cpp
 	src/Protocol/ChunkBatchScheduler.cpp
 	src/Protocol/ChunkDataSerializer.cpp
@@ -31,6 +32,7 @@ if(BUILD_TESTING)
 	find_package(Python3 COMPONENTS Interpreter REQUIRED)
 	add_executable(WorldTests
 		tests/WorldTests.cpp
+		src/World/ChunkData.cpp
 		src/World/FlatWorld.cpp
 		src/World/World.cpp
 	)

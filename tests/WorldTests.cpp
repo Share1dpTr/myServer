@@ -8,10 +8,9 @@ int main() {
 
     // 世界坐标 (-1, 63, -17) 位于区块 (-1, -2) 的本地列 (15, 15)。
     constexpr ChunkCoordinates Coordinates{-1, -2};
-    constexpr auto BlockIndex = (63 - ChunkData::MinY) * ChunkData::ColumnCount + 15 * ChunkData::SectionSize + 15;
 
     const auto Before = WorldUnderTest.GetChunkSnapshot(Coordinates);
-    if ((Before.m_Coordinates != Coordinates) || (Before.m_Blocks[BlockIndex] != BlockType::GrassBlock) ||
+    if ((Before.m_Coordinates != Coordinates) || (Before.GetBlock(15, 63, 15) != BlockType::GrassBlock) ||
         (WorldUnderTest.GetBlock(-1, 62, -17) != BlockType::Dirt) || (WorldUnderTest.GetBlock(-1, 64, -17) != BlockType::Air)) {
         std::cerr << "Unexpected flat terrain at negative coordinates\n";
         return 1;
@@ -24,7 +23,7 @@ int main() {
     }
 
     const auto After = WorldUnderTest.GetChunkSnapshot(Coordinates);
-    if ((After.m_Blocks[BlockIndex] != BlockType::Air) || (Before.m_Blocks[BlockIndex] != BlockType::GrassBlock)) {
+    if ((After.GetBlock(15, 63, 15) != BlockType::Air) || (Before.GetBlock(15, 63, 15) != BlockType::GrassBlock)) {
         std::cerr << "Chunk snapshots did not preserve their captured state\n";
         return 1;
     }

@@ -1,5 +1,6 @@
 #include "PlayPacketEncoder.h"
 
+#include "BlockPositionCodec.h"
 #include "BlockStateIds.h"
 #include "PacketEncoding.h"
 

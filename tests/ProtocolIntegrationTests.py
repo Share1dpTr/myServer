@@ -12,6 +12,7 @@ import unittest
 
 
 PROTOCOL_VERSION = 774
+PLAY_INITIALIZATION_PACKET_IDS = [0x30, 0x3E, 0x46, 0x5F, 0x26, 0x5C]
 SERVER_EXECUTABLE = None
 SERVER_WORKING_DIRECTORY = None
 
@@ -51,6 +52,10 @@ def decode_varint(data, offset=0):
 
 def frame(payload):
     return encode_varint(len(payload)) + payload
+
+
+def pack_block_position(x, y, z):
+    return struct.pack(">Q", ((x & 0x3FFFFFF) << 38) | ((z & 0x3FFFFFF) << 12) | (y & 0xFFF))
 
 
 def read_exact(connection, size):
@@ -368,11 +373,12 @@ class ProtocolIntegrationTests(unittest.TestCase):
             chunk_diameter = view_distance * 2 + 1
             chunk_count = chunk_diameter * chunk_diameter
             play_started = time.monotonic()
-            play_packets = [read_packet(connection) for _ in range(5)]
+            play_packets = [read_packet(connection) for _ in PLAY_INITIALIZATION_PACKET_IDS]
             play_packet_ids = [decode_varint(packet)[0] for packet in play_packets]
-            self.assertEqual(play_packet_ids, [0x30, 0x46, 0x5F, 0x26, 0x5C])
+            self.assertEqual(play_packet_ids, PLAY_INITIALIZATION_PACKET_IDS)
+            self.assertEqual(play_packets[1], b"\x3e\x0d" + struct.pack(">ff", 0.05, 0.1))
             # Start Waiting for Level Chunks before the first chunk batch.
-            self.assertEqual(play_packets[3], b"\x26\x0d\x00\x00\x00\x00")
+            self.assertEqual(play_packets[4], b"\x26\x0d\x00\x00\x00\x00")
             self.assertEqual(struct.unpack_from(">i", play_packets[0], 1)[0], 1)
 
             offset = 1 + 4 + 1
@@ -386,6 +392,13 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 world_names,
                 ["minecraft:overworld", "minecraft:the_end", "minecraft:the_nether"],
             )
+            for _ in range(3):  # Max players, view distance, simulation distance.
+                _, offset = decode_varint(play_packets[0], offset)
+            offset += 3  # Three boolean flags preceding the dimension info.
+            _, offset = decode_varint(play_packets[0], offset)  # Dimension type.
+            dimension_length, offset = decode_varint(play_packets[0], offset)
+            offset += dimension_length + 8  # Dimension name and hashed seed.
+            self.assertEqual(play_packets[0][offset], 1)  # Creative mode.
 
             chunk_packets = self._read_chunk_batch(connection, 9)
             connection.settimeout(0.2)
@@ -543,7 +556,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
     def test_play_rejects_nonfinite_movement(self):
         with self._connect() as connection:
             self._enter_play(connection)
-            for _ in range(5):
+            for _ in PLAY_INITIALIZATION_PACKET_IDS:
                 read_packet(connection)
             self._read_chunk_batch(connection, 9)
             connection.sendall(frame(b"\x00\x01"))
@@ -553,7 +566,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
     def test_chunk_batches_drop_pending_chunks_outside_new_view(self):
         with self._connect() as connection:
             self._enter_play(connection)
-            for _ in range(5):
+            for _ in PLAY_INITIALIZATION_PACKET_IDS:
                 read_packet(connection)
             first_batch = self._read_chunk_batch(connection, 9)
             sent = {struct.unpack_from(">ii", packet, 1) for packet in first_batch}
@@ -584,10 +597,63 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 received.update(struct.unpack_from(">ii", packet, 1) for packet in self._read_chunk_batch(connection, count))
             self.assertEqual(received, {(x, z) for x in range(8, 13) for z in range(-2, 3)})
 
+    def test_creative_break_updates_shared_world_and_acknowledges_client(self):
+        def load_test_chunk(connection, before_teleport=None):
+            self._enter_play(connection)
+            for expected_id in PLAY_INITIALIZATION_PACKET_IDS:
+                self.assertEqual(read_packet(connection)[0], expected_id)
+            self._read_chunk_batch(connection, 9)
+            if before_teleport:
+                before_teleport()
+            connection.sendall(frame(b"\x00\x01"))  # Teleport Confirm.
+            connection.sendall(frame(b"\x1d" + struct.pack(">dddB", -160.5, 64.0, -160.5, 1)))
+            self.assertEqual(read_packet(connection), b"\x5c" + encode_varint(0xFFFFFFF5) * 2)
+            for _ in range(9):
+                self.assertEqual(read_packet(connection)[0], 0x25)
+            self._acknowledge_chunk_batch(connection, 9.0)
+            chunk = self._read_chunk_batch(connection, 9)[0]
+            self.assertEqual(struct.unpack_from(">ii", chunk, 1), (-11, -11))
+            return extract_chunk_data(chunk)
+
+        def check_action(connection, position, status, sequence, expected_state):
+            packed = pack_block_position(*position)
+            connection.sendall(frame(b"\x28" + encode_varint(status) + packed + b"\x01" + encode_varint(sequence)))
+            if expected_state is not None:
+                self.assertEqual(read_packet(connection), b"\x08" + packed + encode_varint(expected_state))
+            self.assertEqual(read_packet(connection), b"\x04" + encode_varint(sequence))
+
+        def surface_blocks(chunk_data):
+            # The first seven sections each encode a single air value and a single biome.
+            section = 7 * 6
+            count, bits = struct.unpack_from(">HB", chunk_data, section)
+            self.assertEqual(bits, 4)
+            palette_length, offset = decode_varint(chunk_data, section + 3)
+            palette = []
+            for _ in range(palette_length):
+                state, offset = decode_varint(chunk_data, offset)
+                palette.append(state)
+            # The final word contains the surface blocks at local Z = 15. X = 15 is the highest nibble.
+            word, = struct.unpack_from(">Q", chunk_data, offset + 255 * 8)
+            return count, palette[(word >> 60) & 0xF], palette[(word >> 56) & 0xF]
+
+        with self._connect() as player, self._connect() as observer:
+            original = load_test_chunk(player, lambda: check_action(player, (0, 63, 0), 0, 1, 8))
+            self.assertEqual(surface_blocks(original), (768, 8, 8))
+
+            target = (-161, 63, -161)
+            check_action(player, (-176, 63, -161), 0, 2, 8)  # In view but out of reach.
+            check_action(player, (-161, 320, -161), 0, 3, None)  # Outside world height.
+            check_action(player, (0, 63, 0), 0, 4, None)  # Unloaded chunk.
+            check_action(player, target, 2, 5, 8)  # Only starting a break removes the block.
+            check_action(player, target, 0, 130, 0)
+
+            updated = load_test_chunk(observer)
+            self.assertEqual(surface_blocks(updated), (767, 0, 8))
+
     def test_missing_chunk_batch_acknowledgment_times_out_despite_keep_alive_reply(self):
         with self._connect() as connection:
             self._enter_play(connection)
-            for _ in range(5):
+            for _ in PLAY_INITIALIZATION_PACKET_IDS:
                 read_packet(connection)
             self._read_chunk_batch(connection, 9)
             batch_received_at = time.monotonic()

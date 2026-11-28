@@ -9,9 +9,11 @@
 #include "Protocol/PacketDecoding.h"
 #include "Protocol/PacketEncoding.h"
 #include "Protocol/PlayPacketEncoder.h"
+#include "Protocol/PlayerActionDecoder.h"
 #include "Protocol/PlayerMovementDecoder.h"
 #include "World/ChunkCoordinates.h"
 #include "World/FlatWorld.h"
+#include "World/World.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -64,7 +66,7 @@ constexpr std::uint32_t ServerboundChunkBatchReceived = 0x0a;
 constexpr std::uint32_t ServerboundKeepAlive          = 0x1b;
 constexpr std::uint32_t ServerboundPlayerLoaded       = 0x2b;
 
-constexpr std::int32_t  ViewDistance      = 2;  // 初始视距，以区块为单位。
+constexpr std::int32_t  ViewDistance      = 8;  // 初始视距，以区块为单位。
 constexpr std::uint32_t InitialTeleportId = 1;
 
 using Clock                             = std::chrono::steady_clock;
@@ -130,13 +132,29 @@ bool IsValidUsername(std::string_view a_Username) {
     });
 }
 
+bool CanReachBlock(const PlayerPose& a_Pose, Protocol774::BlockPosition a_Block) {
+    constexpr double EyeHeight     = 1.62;
+    constexpr double CreativeReach = 5.0;
+
+    // 取玩家眼睛到目标方块包围盒最近点的距离。
+    const auto DistanceToAxis = [](double a_Eye, double a_BlockStart) { return a_Eye - std::clamp(a_Eye, a_BlockStart, a_BlockStart + 1.0); };
+    const auto Dx             = DistanceToAxis(a_Pose.X, a_Block.X);
+    const auto Dy             = DistanceToAxis(a_Pose.Y + EyeHeight, a_Block.Y);
+    const auto Dz             = DistanceToAxis(a_Pose.Z, a_Block.Z);
+    return (Dx * Dx + Dy * Dy + Dz * Dz) <= CreativeReach * CreativeReach;
+}
+
 }  // namespace
 
-Protocol::Protocol(int a_Socket, std::string a_StatusResponse, std::shared_ptr<const ConfigurationData> a_ConfigurationData)
+Protocol::Protocol(int                                      a_Socket,
+                   std::string                              a_StatusResponse,
+                   std::shared_ptr<const ConfigurationData> a_ConfigurationData,
+                   std::shared_ptr<World>                   a_World)
     : m_Socket(a_Socket),
       m_State(State::Handshaking),
       m_StatusResponse(std::move(a_StatusResponse)),
       m_ConfigurationData(std::move(a_ConfigurationData)),
+      m_World(std::move(a_World)),
       m_Session() {}
 
 Protocol::~Protocol() {
@@ -464,6 +482,7 @@ bool Protocol::SendPlayInitialization() {
     const auto& Pose            = m_Session.Pose;
 
     return SendPacket(Protocol774::BuildPlayLoginPayload(static_cast<std::uint32_t>(ViewDistance))) &&
+           SendPacket(Protocol774::BuildCreativeAbilitiesPayload()) &&
            SendPacket(Protocol774::BuildPlayerPositionPayload(*m_Session.PendingTeleportId, Pose.X, Pose.Y, Pose.Z)) &&
            SendPacket(Protocol774::BuildSpawnPositionPayload(FlatWorld::SpawnX, FlatWorld::SpawnY, FlatWorld::SpawnZ)) &&
            SendPacket(Protocol774::BuildStartWaitingForLevelChunksPayload());
@@ -509,7 +528,7 @@ bool Protocol::SendChunkBatch(Clock::time_point a_StartedAt) {
     if (!SendPacket(Protocol774::BuildChunkBatchStartPayload())) { return false; }
 
     for (const auto& Coordinates : Chunks) {
-        const auto Chunk = FlatWorld::GenerateChunk(Coordinates);
+        const auto Chunk = m_World->GetChunkSnapshot(Coordinates);
         if (!SendPacket(Protocol774::SerializeChunk(Chunk))) { return false; }
         m_Session.SentChunks.push_back(Coordinates);
     }
@@ -540,6 +559,34 @@ bool Protocol::HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const st
 
     const auto Center = ChunkFromPosition(Pose->X, Pose->Z);
     return (Center == m_Session.ViewCenter) || UpdateChunkView(Center);
+}
+
+bool Protocol::HandlePlayerAction(std::span<const std::uint8_t> a_Payload) {
+    using Protocol774::PlayerActionType;
+
+    const auto Action = Protocol774::DecodePlayerAction(a_Payload);
+    if (Action == std::nullopt) { return false; }
+    if (Action->Type > PlayerActionType::StopDestroyBlock) { return true; }  //! 暂时不处理破坏方块以外的工作
+
+    const auto             Position = Action->Position;
+    const ChunkCoordinates Chunk{SplitBlockCoordinate(Position.X).Chunk, SplitBlockCoordinate(Position.Z).Chunk};
+
+    if (std::ranges::find(m_Session.SentChunks, Chunk) != m_Session.SentChunks.end()) {
+        std::optional<BlockType> State;
+        const bool               CanBreak =
+            (Action->Type == PlayerActionType::StartDestroyBlock) && !m_Session.PendingTeleportId && CanReachBlock(m_Session.Pose, Position);
+
+        if (CanBreak && m_World->SetBlock(Position.X, Position.Y, Position.Z, BlockType::Air)) {
+            State = BlockType::Air;
+        } else {
+            State = m_World->GetBlock(Position.X, Position.Y, Position.Z);
+        }
+
+        // 先交付服务端状态，再确认操作序号，让客户端正确结束方块预测。
+        if (State && !SendPacket(Protocol774::BuildBlockUpdatePayload(Position, *State))) { return false; }
+    }
+
+    return SendPacket(Protocol774::BuildBlockChangedAckPayload(Action->Sequence));
 }
 
 void Protocol::RunPlayLoop() {
@@ -574,6 +621,8 @@ void Protocol::RunPlayLoop() {
         } else if (PacketId == ServerboundChunkBatchReceived) {
             // 客户端发给服务端的区块批次确认包，接下来希望按每Tick X 个区块的速率发送
             if (!HandleChunkBatchReceived(std::span<const std::uint8_t>(Packet).subspan(Offset))) { return; }
+        } else if (PacketId == Protocol774::ServerboundPlayerAction) {
+            if (!HandlePlayerAction(std::span<const std::uint8_t>(Packet).subspan(Offset))) { return; }
         } else if ((PacketId == ServerboundPlayerLoaded) && (Offset != Packet.size())) {
             // 玩家加载完成包不应携带额外数据。
             return;

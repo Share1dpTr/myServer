@@ -6,6 +6,7 @@
 
 #include "ConfigurationData.h"
 #include "Protocol.h"
+#include "World/World.h"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -15,6 +16,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -120,6 +122,7 @@ int Server::Run() {
     std::signal(SIGPIPE, SIG_IGN);
     if (!StartListening()) { return 1; }
 
+    const auto SharedWorld = std::make_shared<World>();
     std::cout << ServerVersionName << " listening on port " << m_Port << '\n';
     while (true) {
         const int ClientSocket = accept(m_Listener, nullptr, nullptr);
@@ -131,8 +134,8 @@ int Server::Run() {
         }
 
         try {
-            std::thread([ClientSocket, StatusResponse = m_StatusResponse, Configuration]() mutable {
-                Protocol protocol(ClientSocket, std::move(StatusResponse), Configuration);
+            std::thread([ClientSocket, StatusResponse = m_StatusResponse, Configuration, SharedWorld]() mutable {
+                Protocol protocol(ClientSocket, std::move(StatusResponse), Configuration, SharedWorld);
                 protocol.Handle();
             }).detach();
         } catch (const std::system_error& Error) {

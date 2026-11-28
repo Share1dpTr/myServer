@@ -17,12 +17,16 @@
 #include <vector>
 
 class ConfigurationData;
+class World;
 
 class Protocol {
    public:
     static constexpr std::uint32_t ProtocolVersion = 774;
 
-    Protocol(int a_Socket, std::string a_StatusResponse, std::shared_ptr<const ConfigurationData> a_ConfigurationData);
+    Protocol(int                                      a_Socket,
+             std::string                              a_StatusResponse,
+             std::shared_ptr<const ConfigurationData> a_ConfigurationData,
+             std::shared_ptr<World>                   a_World);
     ~Protocol();
 
     Protocol(const Protocol&)            = delete;
@@ -91,11 +95,13 @@ class Protocol {
     bool SendChunkBatch(std::chrono::steady_clock::time_point a_StartedAt);
     bool HandleChunkBatchReceived(std::span<const std::uint8_t> a_Payload);
     bool HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload);
+    bool HandlePlayerAction(std::span<const std::uint8_t> a_Payload);
     void RunPlayLoop();
 
     int                                      m_Socket;
     State                                    m_State;
     std::string                              m_StatusResponse;
     std::shared_ptr<const ConfigurationData> m_ConfigurationData;
+    std::shared_ptr<World>                   m_World;
     ClientSession                            m_Session;
 };

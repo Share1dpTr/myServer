@@ -15,7 +15,7 @@ struct ClientSession {
     std::string                   Username;
     std::array<std::uint8_t, 16>  PlayerUUID{};
     PlayerPose                    Pose;
-    std::optional<std::uint32_t>  PendingTeleportId;
+    std::optional<std::uint32_t>  PendingTeleportId;  ///< 等待客户端确认的传送 ID，空值表示没有待确认的传送。
     ChunkCoordinates              ViewCenter{};
     std::vector<ChunkCoordinates> SentChunks;  // 已经发送的区块
     ChunkBatchScheduler           ChunkBatches;

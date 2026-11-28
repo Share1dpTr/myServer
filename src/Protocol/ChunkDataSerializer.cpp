@@ -1,6 +1,7 @@
 #include "ChunkDataSerializer.h"
 
 #include "../World/ChunkData.h"
+#include "BlockStateIds.h"
 #include "PacketEncoding.h"
 
 #include <array>
@@ -15,10 +16,10 @@ using PacketEncoding::AppendInt32;
 using PacketEncoding::AppendUInt16;
 using PacketEncoding::AppendUInt64;
 using PacketEncoding::AppendVarInt;
+using Protocol774::BlockStateIds;
 
 constexpr std::uint32_t                ClientboundChunkDataAndLight = 0x2c;
-// Registry IDs in the order of BlockType and Biome, respectively.
-constexpr std::array<std::uint32_t, 3> BlockStateIds{0 /*空气*/, 8 /*草方块*/, 10 /*泥土*/};
+// Registry IDs in the order of Biome.
 constexpr std::array<std::uint32_t, 1> BiomeIds{40};
 
 constexpr unsigned BlockPaletteBits = 4;

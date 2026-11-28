@@ -10,10 +10,12 @@ add_executable(myServer
 	src/Protocol/ChunkBatchScheduler.cpp
 	src/Protocol/ChunkDataSerializer.cpp
 	src/Protocol/PlayPacketEncoder.cpp
+	src/Protocol/PlayerActionDecoder.cpp
 	src/Protocol/PlayerMovementDecoder.cpp
 	src/Server.cpp
 	src/World/ChunkData.cpp
 	src/World/FlatWorld.cpp
+	src/World/World.cpp
 )
 target_compile_features(myServer PRIVATE cxx_std_20)
 target_link_libraries(myServer PRIVATE Threads::Threads)
@@ -27,6 +29,15 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
 	find_package(Python3 COMPONENTS Interpreter REQUIRED)
+	add_executable(WorldTests
+		tests/WorldTests.cpp
+		src/World/FlatWorld.cpp
+		src/World/World.cpp
+	)
+	target_compile_features(WorldTests PRIVATE cxx_std_20)
+	target_include_directories(WorldTests PRIVATE src)
+	target_link_libraries(WorldTests PRIVATE Threads::Threads)
+	add_test(NAME WorldTests COMMAND WorldTests)
 	add_test(
 		NAME ProtocolIntegrationTests
 		COMMAND

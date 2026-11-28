@@ -1,6 +1,9 @@
 #include "PlayPacketEncoder.h"
 
+#include "BlockStateIds.h"
 #include "PacketEncoding.h"
+
+#include <cstddef>
 
 namespace {
 
@@ -13,17 +16,22 @@ using PacketEncoding::AppendString;
 using PacketEncoding::AppendUInt64;
 using PacketEncoding::AppendVarInt;
 
+constexpr std::uint32_t ClientboundBlockChangedAck    = 0x04;
+constexpr std::uint32_t ClientboundBlockUpdate        = 0x08;
 constexpr std::uint32_t ClientboundChunkBatchFinished = 0x0b;
 constexpr std::uint32_t ClientboundChunkBatchStart    = 0x0c;
 constexpr std::uint32_t ClientboundUnloadChunk        = 0x25;
 constexpr std::uint32_t ClientboundGameEvent          = 0x26;
 constexpr std::uint32_t ClientboundKeepAlive          = 0x2b;
 constexpr std::uint32_t ClientboundLogin              = 0x30;
+constexpr std::uint32_t ClientboundPlayerAbilities    = 0x3e;
 constexpr std::uint32_t ClientboundPosition           = 0x46;
 constexpr std::uint32_t ClientboundUpdateViewPosition = 0x5c;
 constexpr std::uint32_t ClientboundSpawnPosition      = 0x5f;
 
 constexpr std::uint8_t GameEventStartWaitingForLevelChunks = 13;
+constexpr std::uint8_t CreativeGameMode                    = 1;
+constexpr std::uint8_t CreativeAbilities                   = 0x01 | 0x04 | 0x08;  // 无敌、允许飞行、即时破坏。
 
 }  // namespace
 
@@ -48,7 +56,7 @@ std::vector<std::uint8_t> BuildPlayLoginPayload(std::uint32_t a_ViewDistance) {
     AppendVarInt(Payload, 0);                       // 当前维度在注册表中的索引。
     AppendString(Payload, "minecraft:overworld");   // 当前维度的名称。
     AppendInt64(Payload, 0);                        // 世界种子的哈希值。
-    AppendByte(Payload, 0);                         // 当前游戏模式；0 表示生存模式。
+    AppendByte(Payload, CreativeGameMode);          // 当前游戏模式。
     AppendByte(Payload, 0xff);                      // 前一游戏模式；-1 表示未知或无前一模式。
     AppendByte(Payload, 0);                         // 是否为调试世界；0 表示否。
     AppendByte(Payload, 1);                         // 是否为超平坦世界；1 表示是。
@@ -59,18 +67,22 @@ std::vector<std::uint8_t> BuildPlayLoginPayload(std::uint32_t a_ViewDistance) {
     return Payload;
 }
 
-std::vector<std::uint8_t> BuildSpawnPositionPayload(std::int32_t a_X, std::int32_t a_Y, std::int32_t a_Z) {
-    // 依次写入 26 位 X、26 位 Z 和 12 位 Y。
-    const auto PackedPosition = ((static_cast<std::uint64_t>(a_X) & 0x3ffffff) << 38) |
-                                ((static_cast<std::uint64_t>(a_Z) & 0x3ffffff) << 12) |
-                                (static_cast<std::uint64_t>(a_Y) & 0xfff);
-
+std::vector<std::uint8_t> BuildCreativeAbilitiesPayload() {
     std::vector<std::uint8_t> Payload;
-    AppendVarInt(Payload, ClientboundSpawnPosition);  // 数据包 ID：出生点位置。
-    AppendString(Payload, "minecraft:overworld");     // 出生点所属维度。
-    AppendUInt64(Payload, PackedPosition);            // 出生点位置。
-    AppendFloat32(Payload, 0.0F);                     // 出生点角度 Yaw。
-    AppendFloat32(Payload, 0.0F);                     // 出生点角度 Pitch。
+    AppendVarInt(Payload, ClientboundPlayerAbilities);
+    AppendByte(Payload, CreativeAbilities);
+    AppendFloat32(Payload, 0.05F);  // 飞行速度。
+    AppendFloat32(Payload, 0.1F);   // 行走速度。
+    return Payload;
+}
+
+std::vector<std::uint8_t> BuildSpawnPositionPayload(std::int32_t a_X, std::int32_t a_Y, std::int32_t a_Z) {
+    std::vector<std::uint8_t> Payload;
+    AppendVarInt(Payload, ClientboundSpawnPosition);          // 数据包 ID：出生点位置。
+    AppendString(Payload, "minecraft:overworld");             // 出生点所属维度。
+    AppendUInt64(Payload, PackBlockPosition({a_X, a_Y, a_Z}));  // 出生点位置。
+    AppendFloat32(Payload, 0.0F);                             // 出生点角度 Yaw。
+    AppendFloat32(Payload, 0.0F);                             // 出生点角度 Pitch。
     return Payload;
 }
 
@@ -132,6 +144,21 @@ std::vector<std::uint8_t> BuildKeepAlivePayload(std::uint64_t a_Id) {
     std::vector<std::uint8_t> Payload;
     AppendVarInt(Payload, ClientboundKeepAlive);
     AppendUInt64(Payload, a_Id);
+    return Payload;
+}
+
+std::vector<std::uint8_t> BuildBlockUpdatePayload(BlockPosition a_Position, BlockType a_Block) {
+    std::vector<std::uint8_t> Payload;
+    AppendVarInt(Payload, ClientboundBlockUpdate);
+    AppendUInt64(Payload, PackBlockPosition(a_Position));
+    AppendVarInt(Payload, BlockStateIds[static_cast<std::size_t>(a_Block)]);
+    return Payload;
+}
+
+std::vector<std::uint8_t> BuildBlockChangedAckPayload(std::uint32_t a_Sequence) {
+    std::vector<std::uint8_t> Payload;
+    AppendVarInt(Payload, ClientboundBlockChangedAck);
+    AppendVarInt(Payload, a_Sequence);
     return Payload;
 }
 

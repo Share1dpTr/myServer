@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../World/ChunkData.h"
+#include "../World/ChunkCoordinates.h"
 
 #include <chrono>
 #include <cstddef>

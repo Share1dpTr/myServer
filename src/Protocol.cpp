@@ -6,13 +6,14 @@
 
 #include "ConfigurationData.h"
 #include "Protocol/ChunkDataSerializer.h"
+#include "Protocol/PacketDecoding.h"
 #include "Protocol/PacketEncoding.h"
 #include "Protocol/PlayPacketEncoder.h"
 #include "Protocol/PlayerMovementDecoder.h"
+#include "World/ChunkCoordinates.h"
 #include "World/FlatWorld.h"
 
 #include <algorithm>
-#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -32,6 +33,8 @@
 
 namespace {
 
+using PacketDecoding::ReadString;
+using PacketDecoding::ReadVarInt;
 using PacketEncoding::AppendVarInt;
 
 constexpr std::uint32_t MaxPacketSize          = 1024 * 1024;
@@ -68,31 +71,6 @@ using Clock                             = std::chrono::steady_clock;
 constexpr auto KeepAliveInterval        = std::chrono::seconds(15);
 constexpr auto KeepAliveResponseTimeout = std::chrono::seconds(30);
 constexpr auto PlayPacketReadTimeout    = std::chrono::seconds(5);
-
-/**
- * @brief 从字节流中读取一个 VarInt 值。
- * @param a_Input 输入字节流。
- * @param a_Offset 输入偏移量，读取后会更新。
- * @param a_Value 输出的 VarInt 值。
- * @return 如果成功读取，则返回 true；否则返回 false。
- */
-bool ReadVarInt(const std::vector<std::uint8_t>& a_Input, std::size_t& a_Offset, std::uint32_t& a_Value);
-
-/**
- * @brief 从字节流中读取一个字符串。
- * @param a_Input 输入字节流。
- * @param a_Offset 输入偏移量，读取后会更新。
- * @param a_MaxLength 字符串的最大长度。
- * @return 如果成功读取，则返回 true；否则返回 false。
- * @warning 暂时不读取字符串内容
- */
-bool ReadString(const std::vector<std::uint8_t>& a_Input, std::size_t& a_Offset, std::size_t a_MaxLength) {
-    std::uint32_t Length = 0;
-    if (!ReadVarInt(a_Input, a_Offset, Length) || (Length > a_MaxLength) || (Length > a_Input.size() - a_Offset)) { return false; }
-
-    a_Offset += Length;
-    return true;
-}
 
 bool ReadBoolean(const std::vector<std::uint8_t>& a_Input, std::size_t& a_Offset) {
     if (a_Offset >= a_Input.size()) { return false; }
@@ -143,20 +121,6 @@ bool SendExact(int a_Socket, const std::uint8_t* a_Data, std::size_t a_Size) {
         a_Size -= static_cast<std::size_t>(BytesSent);
     }
     return true;
-}
-
-bool ReadVarInt(const std::vector<std::uint8_t>& a_Input, std::size_t& a_Offset, std::uint32_t& a_Value) {
-    a_Value = 0;
-    for (unsigned Index = 0; Index < 5; ++Index) {
-        if (a_Offset >= a_Input.size()) { return false; }
-
-        const auto Byte = a_Input[a_Offset++];
-        if ((Index == 4) && ((Byte & 0xf0) != 0)) { return false; }
-
-        a_Value |= static_cast<std::uint32_t>(Byte & 0x7f) << (Index * 7);
-        if ((Byte & 0x80) == 0) { return true; }
-    }
-    return false;
 }
 
 bool IsValidUsername(std::string_view a_Username) {
@@ -234,26 +198,14 @@ bool Protocol::ReadPacket(std::vector<std::uint8_t>& a_Packet, KeepAliveState* a
         return ReadPlayBytes(a_Data, a_Size, PacketDeadline, *a_KeepAlive);
     };
 
-    std::uint32_t Length = 0;
-
-    // Minecraft 的 TCP 包格式是[VarInt 长度前缀][payload（长度为 Length 字节）]
-    // VarInt 编码规则（Minecraft / protobuf 通用）
-    // 解析 VarInt 长度前缀(1-5 字节)
-
-    // 每个字节的低 7 位是有效数据；
-    // 最高位（0x80）是「继续标志」：为 1 表示后面还有字节，为 0 表示这是最后一个字节；
-    for (unsigned Index = 0; Index < 5; ++Index) {
-        std::uint8_t Byte = 0;
-        if (!ReadBytes(&Byte, 1)) { return false; }
-        if ((Index == 4) && ((Byte & 0xf0) != 0)) {
-            // 32 位整数最多用第 5 字节的低4位表示（5×7 = 35 位，够 32 位）。
-            return false;
-        }
-
-        Length |= static_cast<std::uint32_t>(Byte & 0x7f) << (Index * 7);
-        if ((Byte & 0x80) == 0)  // 处理最后字节
-        {
-            if ((Length == 0) || (Length > MaxPacketSize)) { return false; }
+    // 逐字节读取长度前缀，最高位为 0 时停止，避免提前读取包体。
+    std::array<std::uint8_t, PacketDecoding::MaxVarIntBytes> Prefix{};
+    for (std::size_t Index = 0; Index < Prefix.size(); ++Index) {
+        if (!ReadBytes(&Prefix[Index], 1)) { return false; }
+        if ((Prefix[Index] & 0x80) == 0) {
+            std::size_t   Offset = 0;
+            std::uint32_t Length = 0;
+            if (!ReadVarInt(std::span(Prefix).first(Index + 1), Offset, Length) || (Length == 0) || (Length > MaxPacketSize)) { return false; }
             a_Packet.resize(Length);
             return ReadBytes(a_Packet.data(), a_Packet.size());
         }
@@ -277,21 +229,18 @@ bool Protocol::ParseHandshake(const std::vector<std::uint8_t>& a_Packet, std::ui
     // ![Server Port: Unsigned Short = 2 字节，大端] 默认端口 25565
     // [Next State: VarInt]   // 1 = status（查状态），2 = login（登录）
 
-    std::size_t   Offset        = 0;
-    std::uint32_t PacketId      = 0;
-    std::uint32_t AddressLength = 0;
-    std::uint32_t NextState     = 0;
+    std::size_t      Offset    = 0;
+    std::uint32_t    PacketId  = 0;
+    std::uint32_t    NextState = 0;
+    std::uint16_t    Port      = 0;
+    std::string_view Address;
 
     // 跳过地址字符串和端口
     if (!ReadVarInt(a_Packet, Offset, PacketId) || (PacketId != ServerboundHandshake) || !ReadVarInt(a_Packet, Offset, a_ClientProtocol) ||
-        !ReadVarInt(a_Packet, Offset, AddressLength) || (AddressLength > MaxServerAddressLength) ||
-        (Offset + AddressLength + 2 > a_Packet.size()))  // 剩余空间必须够放「地址字符串 : 端口」
-    {
+        !ReadString(a_Packet, Offset, MaxServerAddressLength, Address) || !PacketDecoding::ReadBigEndian(a_Packet, Offset, Port) ||
+        !ReadVarInt(a_Packet, Offset, NextState) || (Offset != a_Packet.size())) {
         return false;
     }
-
-    Offset += AddressLength + 2;
-    if (!ReadVarInt(a_Packet, Offset, NextState) || (Offset != a_Packet.size())) { return false; }
 
     switch (NextState) {
         case 1: m_State = State::Status; return true;
@@ -340,24 +289,23 @@ void Protocol::HandleStatus() {
 }
 
 bool Protocol::ParseLoginStart(const std::vector<std::uint8_t>& a_Packet, std::string& a_Username, std::array<std::uint8_t, 16>& a_PlayerUUID) {
-    std::size_t   Offset     = 0;
-    std::uint32_t PacketId   = 0;
-    std::uint32_t NameLength = 0;
+    std::size_t      Offset   = 0;
+    std::uint32_t    PacketId = 0;
+    std::string_view Username;
 
-    //
     //   [包 ID: 0x00]
     //   [用户名长度]
     //   [用户名]
     //   [16 字节 UUID]
-    if (!ReadVarInt(a_Packet, Offset, PacketId) || (PacketId != ServerboundLoginStart) || !ReadVarInt(a_Packet, Offset, NameLength) ||
-        (NameLength == 0) || (NameLength > MaxUsernameLength) || (Offset + NameLength + a_PlayerUUID.size() != a_Packet.size())) {
+
+    if (!ReadVarInt(a_Packet, Offset, PacketId) || (PacketId != ServerboundLoginStart) ||
+        !ReadString(a_Packet, Offset, MaxUsernameLength, Username) || !IsValidUsername(Username) ||
+        (a_Packet.size() - Offset != a_PlayerUUID.size())) {
+        //! 这里暂时不检查UID，直接赋值
         return false;
     }
 
-    a_Username.assign(reinterpret_cast<const char*>(a_Packet.data() + Offset), NameLength);
-    if (!IsValidUsername(a_Username)) { return false; }
-
-    Offset += NameLength;
+    a_Username.assign(Username);
     std::copy_n(a_Packet.begin() + static_cast<std::ptrdiff_t>(Offset), a_PlayerUUID.size(), a_PlayerUUID.begin());
     return true;
 }
@@ -380,6 +328,21 @@ bool Protocol::IsLoginAcknowledged(const std::vector<std::uint8_t>& a_Packet) {
     return ReadVarInt(a_Packet, Offset, PacketId) && (PacketId == ServerboundLoginAcknowledged) && (Offset == a_Packet.size());
 }
 
+void Protocol::HandleLogin() {
+    std::vector<std::uint8_t>    Packet;
+    std::array<std::uint8_t, 16> PlayerUUID{};
+    std::string                  Username;
+
+    if (!ReadPacket(Packet) || !ParseLoginStart(Packet, Username, PlayerUUID) || !SendLoginSuccess(Username, PlayerUUID)) { return; }
+
+    // Login Success 后客户端会发送 Login Acknowledged。
+    if (!ReadPacket(Packet) || !IsLoginAcknowledged(Packet)) { return; }
+
+    m_Session.Username   = std::move(Username);
+    m_Session.PlayerUUID = PlayerUUID;
+    m_State              = State::Configuration;
+}
+
 bool Protocol::IsConfigurationSettings(const std::vector<std::uint8_t>& a_Packet) {
     // Minecraft 配置设置数据包格式：
     // [Packet ID: VarInt = 0x00]
@@ -393,14 +356,15 @@ bool Protocol::IsConfigurationSettings(const std::vector<std::uint8_t>& a_Packet
     // [Allow Server Listings: Boolean]
     // [Particle Status: VarInt]
 
-    std::size_t   Offset         = 0;
-    std::uint32_t PacketId       = 0;
-    std::uint32_t ChatMode       = 0;
-    std::uint32_t MainHand       = 0;
-    std::uint32_t ParticleStatus = 0;
+    std::size_t      Offset         = 0;
+    std::uint32_t    PacketId       = 0;
+    std::uint32_t    ChatMode       = 0;
+    std::uint32_t    MainHand       = 0;
+    std::uint32_t    ParticleStatus = 0;
+    std::string_view Locale;
 
-    if (!ReadVarInt(a_Packet, Offset, PacketId) || (PacketId != ServerboundConfigurationSettings) || !ReadString(a_Packet, Offset, MaxLocaleLength) ||
-        (Offset >= a_Packet.size())) {
+    if (!ReadVarInt(a_Packet, Offset, PacketId) || (PacketId != ServerboundConfigurationSettings) ||
+        !ReadString(a_Packet, Offset, MaxLocaleLength, Locale) || (Offset >= a_Packet.size())) {
         return false;
     }
 
@@ -419,40 +383,19 @@ bool Protocol::IsConfigurationSettings(const std::vector<std::uint8_t>& a_Packet
 bool Protocol::IsConfigurationBrandPayload(const std::vector<std::uint8_t>& a_Packet) {
     static constexpr std::string_view BrandChannel = "minecraft:brand";
 
-    std::size_t   Offset        = 0;
-    std::uint32_t PacketId      = 0;
-    std::uint32_t ChannelLength = 0;
-    if (!ReadVarInt(a_Packet, Offset, PacketId) || (PacketId != ServerboundConfigurationCustomPayload) ||
-        !ReadVarInt(a_Packet, Offset, ChannelLength) || (ChannelLength != BrandChannel.size()) || (ChannelLength > a_Packet.size() - Offset)) {
-        return false;
-    }
-
-    const auto ChannelBegin = a_Packet.begin() + static_cast<std::ptrdiff_t>(Offset);
-    if (!std::equal(BrandChannel.begin(), BrandChannel.end(), ChannelBegin)) { return false; }
-    Offset += ChannelLength;
-
-    return ReadString(a_Packet, Offset, MaxBrandNameLength) && (Offset == a_Packet.size());
+    std::size_t      Offset   = 0;
+    std::uint32_t    PacketId = 0;
+    std::string_view Channel;
+    std::string_view Brand;
+    return ReadVarInt(a_Packet, Offset, PacketId) && (PacketId == ServerboundConfigurationCustomPayload) &&
+           ReadString(a_Packet, Offset, BrandChannel.size(), Channel) && (Channel == BrandChannel) &&
+           ReadString(a_Packet, Offset, MaxBrandNameLength, Brand) && (Offset == a_Packet.size());
 }
 
 bool Protocol::IsFinishConfigurationAcknowledged(const std::vector<std::uint8_t>& a_Packet) {
     std::size_t   Offset   = 0;
     std::uint32_t PacketId = 0;
     return ReadVarInt(a_Packet, Offset, PacketId) && (PacketId == ServerboundFinishConfiguration) && (Offset == a_Packet.size());
-}
-
-void Protocol::HandleLogin() {
-    std::vector<std::uint8_t>    Packet;
-    std::array<std::uint8_t, 16> PlayerUUID{};
-    std::string                  Username;
-
-    if (!ReadPacket(Packet) || !ParseLoginStart(Packet, Username, PlayerUUID) || !SendLoginSuccess(Username, PlayerUUID)) { return; }
-
-    // Login Success 后客户端会发送 Login Acknowledged。
-    if (!ReadPacket(Packet) || !IsLoginAcknowledged(Packet)) { return; }
-
-    m_Session.Username   = std::move(Username);
-    m_Session.PlayerUUID = PlayerUUID;
-    m_State              = State::Configuration;
 }
 
 void Protocol::HandleConfiguration() {
@@ -568,12 +511,12 @@ bool Protocol::SendChunkBatch(Clock::time_point a_StartedAt) {
 }
 
 bool Protocol::HandleChunkBatchReceived(std::span<const std::uint8_t> a_Payload) {
-    if (a_Payload.size() != sizeof(std::uint32_t)) { return false; }
-
-    std::uint32_t Bits = 0;
-    for (const auto Byte : a_Payload) { Bits = (Bits << 8) | Byte; }
-    const auto DesiredChunksPerTick = std::bit_cast<float>(Bits);
-    if (!std::isfinite(DesiredChunksPerTick) || (DesiredChunksPerTick <= 0.0F)) { return false; }
+    std::size_t Offset               = 0;
+    float       DesiredChunksPerTick = 0.0F;
+    if (!PacketDecoding::ReadFloat32(a_Payload, Offset, DesiredChunksPerTick) || (Offset != a_Payload.size()) ||
+        !std::isfinite(DesiredChunksPerTick) || (DesiredChunksPerTick <= 0.0F)) {
+        return false;
+    }
 
     m_Session.ChunkBatches.Acknowledge(DesiredChunksPerTick);
     return true;
@@ -586,12 +529,7 @@ bool Protocol::HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const st
 
     m_Session.Pose = *Pose;
 
-    // 先向下取整到方块坐标，再换算为区块坐标，让 -0.1 落在区块 -1。
-    constexpr auto         ChunkSize = static_cast<double>(ChunkData::SectionSize);
-    const ChunkCoordinates Center{
-        static_cast<std::int32_t>(std::floor(std::floor(Pose->X) / ChunkSize)),
-        static_cast<std::int32_t>(std::floor(std::floor(Pose->Z) / ChunkSize)),
-    };
+    const auto Center = ChunkFromPosition(Pose->X, Pose->Z);
     return (Center == m_Session.ViewCenter) || UpdateChunkView(Center);
 }
 
@@ -615,11 +553,9 @@ void Protocol::RunPlayLoop() {
             if (!HandlePlayerMovement(PacketId, std::span<const std::uint8_t>(Packet).subspan(Offset))) { return; }
         } else if (PacketId == ServerboundKeepAlive) {
             // 只有收到预期心跳 ID 时才重新安排下一次心跳。
-            if ((Packet.size() != Offset + sizeof(std::uint64_t)) || !KeepAlive.PendingId) { continue; }
-
             std::uint64_t KeepAliveId = 0;
+            if (!KeepAlive.PendingId || !PacketDecoding::ReadBigEndian(Packet, Offset, KeepAliveId) || (Offset != Packet.size())) { continue; }
 
-            for (std::size_t Index = 0; Index < sizeof(KeepAliveId); ++Index) { KeepAliveId = (KeepAliveId << 8) | Packet[Offset + Index]; }
             const auto Now = Clock::now();
             if (Now >= KeepAlive.Deadline) { return; }
             if (KeepAliveId == *KeepAlive.PendingId) {

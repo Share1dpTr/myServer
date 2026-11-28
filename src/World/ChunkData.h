@@ -1,16 +1,11 @@
 #pragma once
 
+#include "ChunkCoordinates.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
-
-struct ChunkCoordinates {
-    std::int32_t X;
-    std::int32_t Z;
-
-    bool operator==(const ChunkCoordinates&) const = default;
-};
 
 enum class BlockType : std::uint8_t {
     Air,
@@ -23,7 +18,7 @@ enum class Biome : std::uint8_t {
 };
 
 struct ChunkData {
-    static constexpr std::size_t  SectionSize      = 16;  // 区块垂直长度
+    static constexpr std::size_t  SectionSize      = ChunkCoordinates::Width;  // 区块段每条边的方块数。
     static constexpr std::size_t  ColumnCount      = SectionSize * SectionSize;
     static constexpr std::size_t  BlocksPerSection = ColumnCount * SectionSize;
     static constexpr std::size_t  SectionCount     = 24;

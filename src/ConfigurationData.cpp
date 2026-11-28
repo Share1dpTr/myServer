@@ -3,15 +3,20 @@
 // Implements loading and validation of the protocol configuration snapshot
 
 #include "ConfigurationData.h"
+#include "Protocol/PacketDecoding.h"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <fstream>
 #include <set>
+#include <string_view>
 #include <utility>
 
 namespace {
+
+using PacketDecoding::ReadBigEndian;
+using PacketDecoding::ReadVarInt;
 
 constexpr std::uint32_t ProtocolVersion         = 774;
 constexpr std::uint16_t SnapshotFormatVersion   = 1;
@@ -26,63 +31,17 @@ constexpr std::uint32_t ClientboundKnownPacksId = 0x0e;
 constexpr std::uint32_t ClientboundRegistryData = 0x07;
 constexpr std::uint32_t ClientboundFinishConfig = 0x03;
 
-bool ReadVarInt(const std::vector<std::uint8_t>& a_Input, std::size_t& a_Offset, std::uint32_t& a_Value) {
-    a_Value = 0;
-    for (unsigned Index = 0; Index < 5; ++Index) {
-        if (a_Offset >= a_Input.size()) { return false; }
-
-        const auto Byte = a_Input[a_Offset++];
-        if ((Index == 4) && ((Byte & 0xf0) != 0)) { return false; }
-
-        a_Value |= static_cast<std::uint32_t>(Byte & 0x7f) << (Index * 7);
-        if ((Byte & 0x80) == 0) { return true; }
-    }
-    return false;
-}
-
 bool ReadString(const std::vector<std::uint8_t>& a_Input, std::size_t& a_Offset, std::string& a_Value) {
-    std::uint32_t Length = 0;
-    if (!ReadVarInt(a_Input, a_Offset, Length) || (Length > 32767) || (Length > a_Input.size() - a_Offset)) { return false; }
+    std::string_view Value;
+    if (!PacketDecoding::ReadString(a_Input, a_Offset, 32767, Value)) { return false; }
 
-    a_Value.assign(reinterpret_cast<const char*>(a_Input.data() + a_Offset), Length);
-    a_Offset += Length;
+    a_Value.assign(Value);
     return true;
 }
 
 bool ReadPacketId(const std::vector<std::uint8_t>& a_Packet, std::uint32_t& a_PacketId, std::size_t& a_Offset) {
     a_Offset = 0;
     return ReadVarInt(a_Packet, a_Offset, a_PacketId);
-}
-
-/**
- * @brief 从字节数据中读取一个 16 位大端序整数，例如字节 0b00010010、0b00110100 组合为 0b00010010 00110100。
- * @param a_Data 输入字节数据。
- * @param a_Offset 读取偏移量；成功读取后前进 2 字节。
- * @param a_Value 输出读取到的整数。
- * @return 数据中剩余字节足够时返回 true，否则返回 false。
-
- */
-bool ReadBigEndian16(const std::vector<std::uint8_t>& a_Data, std::size_t& a_Offset, std::uint16_t& a_Value) {
-    if (a_Offset + 2 > a_Data.size()) { return false; }
-    a_Value = (static_cast<std::uint16_t>(a_Data[a_Offset]) << 8) | a_Data[a_Offset + 1];
-    a_Offset += 2;
-    return true;
-}
-
-/**
- * @brief 从字节数据中读取一个 32 位大端序整数。
- * @param a_Data 输入字节数据。
- * @param a_Offset 读取偏移量；成功读取后前进 4 字节。
- * @param a_Value 输出读取到的整数。
- * @return 数据中剩余字节足够时返回 true，否则返回 false。
-
- */
-bool ReadBigEndian32(const std::vector<std::uint8_t>& a_Data, std::size_t& a_Offset, std::uint32_t& a_Value) {
-    if (a_Offset + 4 > a_Data.size()) { return false; }
-    a_Value = (static_cast<std::uint32_t>(a_Data[a_Offset]) << 24) | (static_cast<std::uint32_t>(a_Data[a_Offset + 1]) << 16) |
-              (static_cast<std::uint32_t>(a_Data[a_Offset + 2]) << 8) | static_cast<std::uint32_t>(a_Data[a_Offset + 3]);
-    a_Offset += 4;
-    return true;
 }
 
 /**
@@ -267,8 +226,8 @@ bool ConfigurationData::LoadFromFile(const std::string& a_FileName, std::string&
     std::uint16_t FormatVersion    = 0;
     std::uint32_t SnapshotProtocol = 0;
     std::uint32_t PacketCount      = 0;
-    if (!ReadBigEndian16(Data, Offset, FormatVersion) || !ReadBigEndian32(Data, Offset, SnapshotProtocol) ||
-        !ReadBigEndian32(Data, Offset, PacketCount) || (FormatVersion != SnapshotFormatVersion) || (SnapshotProtocol != ProtocolVersion) ||
+    if (!ReadBigEndian(Data, Offset, FormatVersion) || !ReadBigEndian(Data, Offset, SnapshotProtocol) ||
+        !ReadBigEndian(Data, Offset, PacketCount) || (FormatVersion != SnapshotFormatVersion) || (SnapshotProtocol != ProtocolVersion) ||
         (PacketCount > MaximumPacketCount)) {
         a_Error = "Configuration snapshot version or protocol does not match this server.";
         return false;
@@ -279,7 +238,7 @@ bool ConfigurationData::LoadFromFile(const std::string& a_FileName, std::string&
     // 每个数据包前都有 4 字节长度；校验长度后再从快照中提取载荷。
     for (std::uint32_t Index = 0; Index < PacketCount; ++Index) {
         std::uint32_t PacketSize = 0;
-        if (!ReadBigEndian32(Data, Offset, PacketSize) || (PacketSize == 0) || (PacketSize > MaximumPacketSize) ||
+        if (!ReadBigEndian(Data, Offset, PacketSize) || (PacketSize == 0) || (PacketSize > MaximumPacketSize) ||
             (PacketSize > Data.size() - Offset)) {
             a_Error = "Configuration snapshot contains an invalid packet length.";
             return false;

@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -25,6 +26,12 @@ class ChunkBatchScheduler {
     void Acknowledge(float a_DesiredChunksPerTick);
 
     /**
+     * @brief 查询当前批次的确认截止时间。
+     * @return 有待确认批次时返回其截止时间，否则返回 Clock::time_point::max()。
+     */
+    Clock::time_point AcknowledgmentDeadline() const;
+
+    /**
      * @brief 查询下一批最早可以发送的时间。
      * @return 队列为空或等待确认时返回 Clock::time_point::max()，首批可立即发送时返回 Clock::time_point::min()。
      */
@@ -42,8 +49,9 @@ class ChunkBatchScheduler {
      * @brief 整批发送成功后移除队首已发送区块，保留小数预算，并等待客户端确认。
      * @param[in] a_ChunkCount 本批实际发送的区块数，必须为正且不超过 DueBatch 给出的数量。
      * @param[in] a_StartedAt 本批开始发送时的单调时钟时间，用于计算下一批的发送时间。
+     * @param[in] a_FinishedAt 批次结束包发送成功时的单调时钟时间，用于计算确认截止时间。
      */
-    void MarkBatchSent(std::size_t a_ChunkCount, Clock::time_point a_StartedAt);
+    void MarkBatchSent(std::size_t a_ChunkCount, Clock::time_point a_StartedAt, Clock::time_point a_FinishedAt);
 
    private:
     /**
@@ -60,9 +68,9 @@ class ChunkBatchScheduler {
 
     static constexpr double MaxChunksPerTick = 9.0;  // 每刻发送速率的上限，也是首批使用的默认速率。
 
-    std::vector<ChunkCoordinates> m_PendingChunks;                                      // 待发送的区块坐标，队首优先发送。
-    Clock::time_point             m_LastBatchStartedAt     = Clock::time_point::min();  // 上一批开始发送的时间，最小值表示尚未发送过。
-    double                        m_DesiredChunksPerTick   = MaxChunksPerTick;          // 当前采用的发送速率，单位为区块数每Tick。
-    double                        m_FractionalQuota        = 0.0;                       // 上一批预算的小数部分，留给下一批累积。
-    bool                          m_AwaitingAcknowledgment = false;                     // 上一批已发完，正在等待客户端确认。
+    std::vector<ChunkCoordinates>    m_PendingChunks;                                    // 待发送的区块坐标，队首优先发送。
+    Clock::time_point                m_LastBatchStartedAt   = Clock::time_point::min();  // 上一批开始发送的时间，最小值表示尚未发送过。
+    double                           m_DesiredChunksPerTick = MaxChunksPerTick;          // 当前采用的发送速率，单位为区块数每Tick。
+    double                           m_FractionalQuota      = 0.0;                       // 上一批预算的小数部分，留给下一批累积。
+    std::optional<Clock::time_point> m_AcknowledgmentDeadline;                           // 有值时表示正在等待上一批的确认。
 };

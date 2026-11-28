@@ -1,3 +1,4 @@
-build
+/build/
 /registry-1.21.11.pcap
 /data/registry-774.snapshot
+/tools/__pycache__/

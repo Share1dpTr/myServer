@@ -144,9 +144,18 @@ Protocol::~Protocol() {
 }
 
 bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::time_point& a_PacketDeadline, KeepAliveState& a_KeepAlive) {
-    while (a_Size > 0) {
+    // 发送新批次后会返回循环顶部，重新读取确认截止时间。
+    const auto& ChunkBatches = m_Session.ChunkBatches;
+    while (true) {
         const auto Now = Clock::now();
         if (Now >= a_PacketDeadline) { return false; }
+
+        const auto ChunkAckDeadline = ChunkBatches.AcknowledgmentDeadline();
+        if (Now >= ChunkAckDeadline) {
+            std::cerr << "Chunk batch acknowledgment timed out for " << m_Session.Username << '\n';
+            return false;
+        }
+        if (a_Size == 0) { return true; }
 
         // 每次读取前检查心跳，即使套接字一直可读也会按时处理。
         if (Now >= a_KeepAlive.Deadline) {
@@ -159,7 +168,8 @@ bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::ti
             continue;  // 操作完刷新时间
         }
 
-        if (Now >= m_Session.ChunkBatches.NextBatchTime()) {
+        const auto NextBatchTime = ChunkBatches.NextBatchTime();
+        if (Now >= NextBatchTime) {
             if (!SendChunkBatch(Now)) { return false; }
             continue;  // 操作完刷新时间
         }
@@ -178,7 +188,7 @@ bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::ti
 
         // BytesRead == -1
 
-        const auto WakeTime = std::min({a_PacketDeadline, a_KeepAlive.Deadline, m_Session.ChunkBatches.NextBatchTime()});
+        const auto WakeTime = std::min({a_PacketDeadline, a_KeepAlive.Deadline, NextBatchTime, ChunkAckDeadline});
         const auto WaitTime = std::chrono::ceil<std::chrono::milliseconds>(WakeTime - Clock::now());
         if (WaitTime.count() <= 0) { continue; }
 
@@ -187,7 +197,6 @@ bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::ti
         if ((PollResult < 0) && (errno != EINTR)) { return false; }
         if ((PollResult > 0) && ((SocketEvent.revents & (POLLERR | POLLNVAL)) != 0)) { return false; }
     }
-    return Clock::now() < a_PacketDeadline;
 }
 
 bool Protocol::ReadPacket(std::vector<std::uint8_t>& a_Packet, KeepAliveState* a_KeepAlive) {
@@ -506,7 +515,7 @@ bool Protocol::SendChunkBatch(Clock::time_point a_StartedAt) {
     }
     if (!SendPacket(Protocol774::BuildChunkBatchFinishedPayload(static_cast<std::uint32_t>(Chunks.size())))) { return false; }
 
-    m_Session.ChunkBatches.MarkBatchSent(Chunks.size(), a_StartedAt);
+    m_Session.ChunkBatches.MarkBatchSent(Chunks.size(), a_StartedAt, Clock::now());
     return true;
 }
 

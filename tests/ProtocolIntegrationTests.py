@@ -584,6 +584,27 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 received.update(struct.unpack_from(">ii", packet, 1) for packet in self._read_chunk_batch(connection, count))
             self.assertEqual(received, {(x, z) for x in range(8, 13) for z in range(-2, 3)})
 
+    def test_missing_chunk_batch_acknowledgment_times_out_despite_keep_alive_reply(self):
+        with self._connect() as connection:
+            self._enter_play(connection)
+            for _ in range(5):
+                read_packet(connection)
+            self._read_chunk_batch(connection, 9)
+            batch_received_at = time.monotonic()
+
+            connection.settimeout(18)
+            keep_alive = read_packet(connection)
+            self.assertEqual(keep_alive[0], 0x2B)
+            self.assertEqual(len(keep_alive), 9)
+
+            # A delayed but valid reply puts the next heartbeat after the chunk deadline.
+            time.sleep(4)
+            connection.sendall(frame(b"\x1b" + keep_alive[1:]))
+
+            connection.settimeout(max(0.1, batch_received_at + 32 - time.monotonic()))
+            self.assertEqual(connection.recv(1), b"")
+            self.assertGreaterEqual(time.monotonic() - batch_received_at, 28)
+
     def test_configuration_rejects_unoffered_known_pack(self):
         username = b"Alex"
         login_start = b"\x00" + encode_varint(len(username)) + username + bytes(16)

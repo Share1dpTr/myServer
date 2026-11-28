@@ -562,12 +562,28 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self.assertEqual(len(next_keep_alive) - offset, 8)
             self.assertNotEqual(next_keep_alive, keep_alive_packet)
             connection.sendall(frame(b"\x1b" + keep_alive_packet[1:]))
+            # A matching ID with trailing bytes must not acknowledge the heartbeat.
+            connection.sendall(frame(b"\x1b" + next_keep_alive[1:] + b"\x00"))
 
             # An unfinished length prefix cannot postpone the 30-second response deadline.
             time.sleep(max(0, received_at + 27 - time.monotonic()))
             connection.sendall(b"\x80")
             connection.settimeout(4.5)
             self.assertEqual(connection.recv(1), b"")
+
+    def test_play_rejects_invalid_teleport_confirmation(self):
+        for packets in (
+            (b"\x00\x02",),  # Wrong teleport ID.
+            (b"\x00\x01\x00",),  # Trailing payload byte.
+            (b"\x00\x01", b"\x00\x01"),  # Repeated confirmation.
+        ):
+            with self.subTest(packets=packets), self._connect() as connection:
+                self._enter_play(connection)
+                for _ in PLAY_INITIALIZATION_PACKET_IDS:
+                    read_packet(connection)
+                self._read_chunk_batch(connection, 9)
+                connection.sendall(b"".join(frame(packet) for packet in packets))
+                self.assertEqual(connection.recv(1), b"")
 
     def test_play_rejects_nonfinite_movement(self):
         with self._connect() as connection:
@@ -610,9 +626,11 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 connection.recv(1, socket.MSG_PEEK)
             connection.settimeout(3)
 
-            # A fractional rate still sends a batch when the connection is idle.
-            self._acknowledge_chunk_batch(connection, 0.25)
+            # A fractional rate still sends a batch while the next packet is incomplete.
+            movement = frame(b"\x20\x03")
+            connection.sendall(frame(b"\x0a" + struct.pack(">f", 0.05)) + movement[:-1])
             first_new_chunk, = self._read_chunk_batch(connection, 1)
+            connection.sendall(movement[-1:])
             center = (center_x, 0)
             self.assertEqual(struct.unpack_from(">ii", first_new_chunk, 1), center)
             received = {center}

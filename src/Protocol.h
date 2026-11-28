@@ -39,8 +39,14 @@ class Protocol {
     struct KeepAliveState {
         using Clock = std::chrono::steady_clock;
 
-        Clock::time_point            Deadline;
+        Clock::time_point            Deadline;  // 有待确认 ID 时，Deadline 是响应截止时间；否则是下次发送时间。
         std::optional<std::uint64_t> PendingId;
+    };
+
+    enum class PlayTaskResult {
+        Idle,
+        Sent,
+        Failed,
     };
 
     enum class State {
@@ -57,12 +63,16 @@ class Protocol {
      * @param[in] a_KeepAlive Play 阶段的心跳状态，读取期间也会检查其截止时间
      * @return 如果成功读取到一个完整的数据包，则返回 true；否则返回 false
      */
-    bool ReadPacket(std::vector<std::uint8_t>& a_Packet, KeepAliveState* a_KeepAlive = nullptr);
-    bool ReadPlayBytes(std::uint8_t*                          a_Data,
-                       std::size_t                            a_Size,
-                       std::chrono::steady_clock::time_point& a_PacketDeadline,
-                       KeepAliveState&                        a_KeepAlive);
-    bool SendPacket(const std::vector<std::uint8_t>& a_Payload);
+    bool           ReadPacket(std::vector<std::uint8_t>& a_Packet, KeepAliveState* a_KeepAlive = nullptr);
+    bool           ReadPlayBytes(std::uint8_t*                          a_Data,
+                                 std::size_t                            a_Size,
+                                 std::chrono::steady_clock::time_point& a_PacketDeadline,
+                                 KeepAliveState&                        a_KeepAlive);
+    bool           CheckPlayReadDeadlines(std::chrono::steady_clock::time_point a_Now, std::chrono::steady_clock::time_point a_PacketDeadline) const;
+    PlayTaskResult RunDuePlayTask(std::chrono::steady_clock::time_point a_Now, KeepAliveState& a_KeepAlive);
+    std::chrono::steady_clock::time_point NextPlayWakeTime(std::chrono::steady_clock::time_point a_PacketDeadline,
+                                                           const KeepAliveState&                 a_KeepAlive) const;
+    bool                                  SendPacket(const std::vector<std::uint8_t>& a_Payload);
 
     /**
      * @brief 解析客户端发送的握手数据包。
@@ -93,9 +103,13 @@ class Protocol {
     bool SendPlayInitialization();
     bool UpdateChunkView(ChunkCoordinates a_Center);
     bool SendChunkBatch(std::chrono::steady_clock::time_point a_StartedAt);
+    // Play 包处理函数返回 false 时结束连接。
+    bool HandleTeleportConfirm(std::span<const std::uint8_t> a_Payload);
+    bool HandleKeepAliveResponse(std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive);
     bool HandleChunkBatchReceived(std::span<const std::uint8_t> a_Payload);
     bool HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload);
     bool HandlePlayerAction(std::span<const std::uint8_t> a_Payload);
+    bool DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive);
     void RunPlayLoop();
 
     int                                      m_Socket;

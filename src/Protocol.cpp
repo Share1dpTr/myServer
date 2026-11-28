@@ -149,38 +149,46 @@ Protocol::~Protocol() {
     if (m_Socket >= 0) { close(m_Socket); }
 }
 
-bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::time_point& a_PacketDeadline, KeepAliveState& a_KeepAlive) {
-    // 发送新批次后会返回循环顶部，重新读取确认截止时间。
+bool Protocol::CheckPlayReadDeadlines(Clock::time_point a_Now, Clock::time_point a_PacketDeadline) const {
+    if (a_Now >= a_PacketDeadline) { return false; }
+    if (a_Now >= m_Session.View.AcknowledgmentDeadline()) {
+        std::cerr << "Chunk batch acknowledgment timed out for " << m_Session.Username << '\n';
+        return false;
+    }
+    return true;
+}
 
+Protocol::PlayTaskResult Protocol::RunDuePlayTask(Clock::time_point a_Now, KeepAliveState& a_KeepAlive) {
+    if (a_Now >= a_KeepAlive.Deadline) {
+        if (a_KeepAlive.PendingId) { return PlayTaskResult::Failed; }
+
+        const auto Id = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(a_Now.time_since_epoch()).count());
+
+        if (!SendPacket(Protocol774::BuildKeepAlivePayload(Id))) { return PlayTaskResult::Failed; }
+        a_KeepAlive.PendingId = Id;
+        a_KeepAlive.Deadline  = Clock::now() + KeepAliveResponseTimeout;
+        return PlayTaskResult::Sent;
+    }
+
+    if (a_Now >= m_Session.View.NextBatchTime()) { return SendChunkBatch(a_Now) ? PlayTaskResult::Sent : PlayTaskResult::Failed; }
+    return PlayTaskResult::Idle;
+}
+
+Clock::time_point Protocol::NextPlayWakeTime(Clock::time_point a_PacketDeadline, const KeepAliveState& a_KeepAlive) const {
     const auto& View = m_Session.View;
+    return std::min({a_PacketDeadline, a_KeepAlive.Deadline, View.NextBatchTime(), View.AcknowledgmentDeadline()});
+}
 
+bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::time_point& a_PacketDeadline, KeepAliveState& a_KeepAlive) {
     while (true) {
         const auto Now = Clock::now();
-        if (Now >= a_PacketDeadline) { return false; }
-
-        const auto ChunkAckDeadline = View.AcknowledgmentDeadline();
-        if (Now >= ChunkAckDeadline) {
-            std::cerr << "Chunk batch acknowledgment timed out for " << m_Session.Username << '\n';
-            return false;
-        }
+        if (!CheckPlayReadDeadlines(Now, a_PacketDeadline)) { return false; }
         if (a_Size == 0) { return true; }
 
-        // 每次读取前检查心跳，即使套接字一直可读也会按时处理。
-        if (Now >= a_KeepAlive.Deadline) {
-            if (a_KeepAlive.PendingId) { return false; }
-
-            const auto Id = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Now.time_since_epoch()).count());
-            if (!SendPacket(Protocol774::BuildKeepAlivePayload(Id))) { return false; }
-            a_KeepAlive.PendingId = Id;
-            a_KeepAlive.Deadline  = Clock::now() + KeepAliveResponseTimeout;
-            continue;  // 操作完刷新时间
-        }
-
-        const auto NextBatchTime = View.NextBatchTime();
-        if (Now >= NextBatchTime) {
-            if (!SendChunkBatch(Now)) { return false; }
-            continue;  // 操作完刷新时间
-        }
+        // 每次读取前处理到期任务，发送成功后重新取时间并检查截止时间。
+        const auto TaskResult = RunDuePlayTask(Now, a_KeepAlive);
+        if (TaskResult == PlayTaskResult::Failed) { return false; }
+        if (TaskResult == PlayTaskResult::Sent) { continue; }
 
         const auto BytesRead = recv(m_Socket, a_Data, a_Size, MSG_DONTWAIT);
         if (BytesRead > 0) {
@@ -194,9 +202,7 @@ bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::ti
         if (errno == EINTR) { continue; }
         if ((errno != EAGAIN) && (errno != EWOULDBLOCK)) { return false; }
 
-        // BytesRead == -1
-
-        const auto WakeTime = std::min({a_PacketDeadline, a_KeepAlive.Deadline, NextBatchTime, ChunkAckDeadline});
+        const auto WakeTime = NextPlayWakeTime(a_PacketDeadline, a_KeepAlive);
         const auto WaitTime = std::chrono::ceil<std::chrono::milliseconds>(WakeTime - Clock::now());
         if (WaitTime.count() <= 0) { continue; }
 
@@ -503,6 +509,30 @@ bool Protocol::SendChunkBatch(Clock::time_point a_StartedAt) {
     return true;
 }
 
+bool Protocol::HandleTeleportConfirm(std::span<const std::uint8_t> a_Payload) {
+    std::size_t   Offset     = 0;
+    std::uint32_t TeleportId = 0;
+    if (!ReadVarInt(a_Payload, Offset, TeleportId) || (Offset != a_Payload.size()) || (m_Session.PendingTeleportId != TeleportId)) { return false; }
+
+    // 确认当前待处理的传送后，才开始接受移动更新。
+    m_Session.PendingTeleportId.reset();
+    return true;
+}
+
+bool Protocol::HandleKeepAliveResponse(std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive) {
+    std::size_t   Offset      = 0;
+    std::uint64_t KeepAliveId = 0;
+    if (!a_KeepAlive.PendingId || !PacketDecoding::ReadBigEndian(a_Payload, Offset, KeepAliveId) || (Offset != a_Payload.size())) { return true; }
+
+    const auto Now = Clock::now();
+    if (Now >= a_KeepAlive.Deadline) { return false; }
+    if (KeepAliveId == *a_KeepAlive.PendingId) {
+        a_KeepAlive.PendingId.reset();
+        a_KeepAlive.Deadline = Now + KeepAliveInterval;
+    }
+    return true;
+}
+
 bool Protocol::HandleChunkBatchReceived(std::span<const std::uint8_t> a_Payload) {
     std::size_t Offset               = 0;
     float       DesiredChunksPerTick = 0.0F;
@@ -552,6 +582,21 @@ bool Protocol::HandlePlayerAction(std::span<const std::uint8_t> a_Payload) {
     return SendPacket(Protocol774::BuildBlockChangedAckPayload(Action->Sequence));
 }
 
+bool Protocol::DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive) {
+    switch (a_PacketId) {
+        case ServerboundTeleportConfirm: return HandleTeleportConfirm(a_Payload);
+        case ServerboundKeepAlive: return HandleKeepAliveResponse(a_Payload, a_KeepAlive);
+        case ServerboundChunkBatchReceived: return HandleChunkBatchReceived(a_Payload);
+        case Protocol774::ServerboundMovePlayerPosition:
+        case Protocol774::ServerboundMovePlayerPositionLook:
+        case Protocol774::ServerboundMovePlayerLook:
+        case Protocol774::ServerboundMovePlayerStatusOnly: return HandlePlayerMovement(a_PacketId, a_Payload);
+        case Protocol774::ServerboundPlayerAction: return HandlePlayerAction(a_Payload);
+        case ServerboundPlayerLoaded: return a_Payload.empty();
+        default: return true;
+    }
+}
+
 void Protocol::RunPlayLoop() {
     KeepAliveState            KeepAlive{Clock::now() + KeepAliveInterval, std::nullopt};
     std::vector<std::uint8_t> Packet;
@@ -562,34 +607,8 @@ void Protocol::RunPlayLoop() {
 
         if (!ReadVarInt(Packet, Offset, PacketId)) { return; }
 
-        if (PacketId == ServerboundTeleportConfirm) {
-            // 只有确认当前待处理的传送，才开始接受移动更新。
-            std::uint32_t TeleportId = 0;
-
-            if (!ReadVarInt(Packet, Offset, TeleportId) || (Offset != Packet.size()) || (m_Session.PendingTeleportId != TeleportId)) { return; }
-            m_Session.PendingTeleportId.reset();
-        } else if ((PacketId >= Protocol774::ServerboundMovePlayerPosition) && (PacketId <= Protocol774::ServerboundMovePlayerStatusOnly)) {
-            if (!HandlePlayerMovement(PacketId, std::span<const std::uint8_t>(Packet).subspan(Offset))) { return; }
-        } else if (PacketId == ServerboundKeepAlive) {
-            // 只有收到预期心跳 ID 时才重新安排下一次心跳。
-            std::uint64_t KeepAliveId = 0;
-            if (!KeepAlive.PendingId || !PacketDecoding::ReadBigEndian(Packet, Offset, KeepAliveId) || (Offset != Packet.size())) { continue; }
-
-            const auto Now = Clock::now();
-            if (Now >= KeepAlive.Deadline) { return; }
-            if (KeepAliveId == *KeepAlive.PendingId) {
-                KeepAlive.PendingId.reset();
-                KeepAlive.Deadline = Now + KeepAliveInterval;
-            }
-        } else if (PacketId == ServerboundChunkBatchReceived) {
-            // 客户端发给服务端的区块批次确认包，接下来希望按每Tick X 个区块的速率发送
-            if (!HandleChunkBatchReceived(std::span<const std::uint8_t>(Packet).subspan(Offset))) { return; }
-        } else if (PacketId == Protocol774::ServerboundPlayerAction) {
-            if (!HandlePlayerAction(std::span<const std::uint8_t>(Packet).subspan(Offset))) { return; }
-        } else if ((PacketId == ServerboundPlayerLoaded) && (Offset != Packet.size())) {
-            // 玩家加载完成包不应携带额外数据。
-            return;
-        }
+        const auto Payload = std::span<const std::uint8_t>(Packet).subspan(Offset);
+        if (!DispatchPlayPacket(PacketId, Payload, KeepAlive)) { return; }
     }
 }
 

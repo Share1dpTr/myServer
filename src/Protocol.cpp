@@ -139,7 +139,6 @@ Protocol::Protocol(int                                      a_Socket,
                    std::shared_ptr<const ConfigurationData> a_ConfigurationData,
                    std::shared_ptr<World>                   a_World)
     : m_Socket(a_Socket),
-      m_State(State::Handshaking),
       m_StatusResponse(std::move(a_StatusResponse)),
       m_ConfigurationData(std::move(a_ConfigurationData)),
       m_World(std::move(a_World)),
@@ -251,31 +250,28 @@ bool Protocol::SendPacket(const std::vector<std::uint8_t>& a_Payload) {
     return SendExact(m_Socket, Packet.data(), Packet.size());
 }
 
-bool Protocol::ParseHandshake(std::span<const std::uint8_t> a_Payload, std::uint32_t& a_ClientProtocol) {
+std::optional<Protocol::HandshakeInfo> Protocol::ParseHandshake(std::span<const std::uint8_t> a_Payload) {
     // Minecraft 握手数据包格式：
     // [Protocol Version: VarInt] Minecraft 1.21.11 使用协议号 774。
     // ![Server Address: String = VarInt 长度 + UTF-8 字节] 用户填写的服务器地址，长度最大为 255 字节
     // ![Server Port: Unsigned Short = 2 字节，大端] 默认端口 25565
     // [Next State: VarInt]   // 1 = status（查状态），2 = login（登录）
 
-    std::size_t      Offset    = 0;
-    std::uint32_t    NextState = 0;
-    std::uint16_t    Port      = 0;
+    std::size_t      Offset         = 0;
+    std::uint32_t    ClientProtocol = 0;
+    std::uint32_t    NextState      = 0;
+    std::uint16_t    Port           = 0;
     std::string_view Address;
 
     // 跳过地址字符串和端口
-    if (!ReadVarInt(a_Payload, Offset, a_ClientProtocol) || !ReadString(a_Payload, Offset, MaxServerAddressLength, Address) ||
+    if (!ReadVarInt(a_Payload, Offset, ClientProtocol) || !ReadString(a_Payload, Offset, MaxServerAddressLength, Address) ||
         !PacketDecoding::ReadBigEndian(a_Payload, Offset, Port) || !ReadVarInt(a_Payload, Offset, NextState) || (Offset != a_Payload.size())) {
-        return false;
+        return std::nullopt;
     }
 
-    switch (NextState) {
-        case 1: m_State = State::Status; return true;
-
-        case 2: m_State = State::Login; return true;
-
-        default: return false;
-    }
+    const auto Intent = static_cast<HandshakeIntent>(NextState);
+    if ((Intent != HandshakeIntent::Status) && (Intent != HandshakeIntent::Login)) { return std::nullopt; }
+    return HandshakeInfo{ClientProtocol, Intent};
 }
 
 bool Protocol::SendStatusResponse() {
@@ -343,22 +339,22 @@ bool Protocol::SendLoginSuccess(const std::string& a_Username, const std::array<
     return SendPacket(Payload);
 }
 
-void Protocol::HandleLogin() {
+bool Protocol::HandleLogin() {
     std::vector<std::uint8_t>    Buffer;
     std::array<std::uint8_t, 16> PlayerUUID{};
     std::string                  Username;
 
     if (const auto Start = ReadPacket(Buffer); !Start || (Start->Id != ServerboundLoginStart) ||
                                                !ParseLoginStart(Start->Payload, Username, PlayerUUID) || !SendLoginSuccess(Username, PlayerUUID)) {
-        return;
+        return false;
     }
 
     // Login Success 后客户端会发送 Login Acknowledged。
-    if (const auto Ack = ReadPacket(Buffer); !Ack || (Ack->Id != ServerboundLoginAcknowledged) || !Ack->Payload.empty()) { return; }
+    if (const auto Ack = ReadPacket(Buffer); !Ack || (Ack->Id != ServerboundLoginAcknowledged) || !Ack->Payload.empty()) { return false; }
 
     m_Session.Username   = std::move(Username);
     m_Session.PlayerUUID = PlayerUUID;
-    m_State              = State::Configuration;
+    return true;
 }
 
 bool Protocol::IsConfigurationSettings(std::span<const std::uint8_t> a_Payload) {
@@ -403,10 +399,10 @@ bool Protocol::IsConfigurationBrandPayload(std::span<const std::uint8_t> a_Paylo
            ReadString(a_Payload, Offset, MaxBrandNameLength, Brand) && (Offset == a_Payload.size());
 }
 
-void Protocol::HandleConfiguration() {
+bool Protocol::HandleConfiguration() {
     if (m_ConfigurationData == nullptr || !SendPacket(m_ConfigurationData->GetFeatureFlagsPacket()) ||
         !SendPacket(m_ConfigurationData->GetSelectKnownPacksPacket())) {
-        return;
+        return false;
     }
 
     std::vector<std::uint8_t> Buffer;
@@ -414,33 +410,32 @@ void Protocol::HandleConfiguration() {
 
     while (const auto Packet = ReadPacket(Buffer)) {
         if (Packet->Id == ServerboundConfigurationSettings) {
-            if (!IsConfigurationSettings(Packet->Payload)) { return; }
+            if (!IsConfigurationSettings(Packet->Payload)) { return false; }
         } else if (Packet->Id == ServerboundConfigurationCustomPayload) {
             if (!IsConfigurationBrandPayload(Packet->Payload)) {
                 std::cerr << "Client sent an invalid Configuration brand payload.\n";
-                return;
+                return false;
             }
         } else if (Packet->Id == ServerboundSelectKnownPacks) {
             if (!m_ConfigurationData->IsKnownPacksResponsePayload(Packet->Payload)) {
                 std::cerr << "Client sent an invalid Select Known Packs response.\n";
-                return;
+                return false;
             }
             ReceivedKnownPacksResponse = true;
             break;
         } else {
-            return;
+            return false;
         }
     }
 
-    if (!ReceivedKnownPacksResponse) { return; }
+    if (!ReceivedKnownPacksResponse) { return false; }
     for (const auto& RegistryPacket : m_ConfigurationData->GetRegistryDataPackets()) {
-        if (!SendPacket(RegistryPacket)) { return; }
+        if (!SendPacket(RegistryPacket)) { return false; }
     }
-    if (!SendPacket(m_ConfigurationData->GetTagsPacket()) || !SendPacket(m_ConfigurationData->GetFinishConfigurationPacket())) { return; }
+    if (!SendPacket(m_ConfigurationData->GetTagsPacket()) || !SendPacket(m_ConfigurationData->GetFinishConfigurationPacket())) { return false; }
 
-    if (const auto Ack = ReadPacket(Buffer); !Ack || (Ack->Id != ServerboundFinishConfiguration) || !Ack->Payload.empty()) { return; }
-
-    m_State = State::Play;
+    const auto Ack = ReadPacket(Buffer);
+    return Ack && (Ack->Id == ServerboundFinishConfiguration) && Ack->Payload.empty();
 }
 
 void Protocol::HandlePlay() {
@@ -592,24 +587,20 @@ void Protocol::Handle() {
     }
 
     std::vector<std::uint8_t> Buffer;
-    std::uint32_t             ClientProtocol = 0;
 
     // 读取客户端发送的第一个数据包（握手数据包）
-    if (const auto Handshake = ReadPacket(Buffer);
-        !Handshake || (Handshake->Id != ServerboundHandshake) || !ParseHandshake(Handshake->Payload, ClientProtocol)) {
-        return;
-    }
+    const auto Packet = ReadPacket(Buffer);
+    if (Packet == std::nullopt || (Packet->Id != ServerboundHandshake)) { return; }
+    const auto Handshake = ParseHandshake(Packet->Payload);
+    if (Handshake == std::nullopt) { return; }
 
-    if (m_State == State::Status) {
+    if (Handshake->Intent == HandshakeIntent::Status) {
         HandleStatus();
-    } else if (m_State == State::Login) {
-        if (ClientProtocol != ProtocolVersion) { return; }
-        HandleLogin();
-        if (m_State == State::Configuration) { HandleConfiguration(); }
-    } else if (m_State == State::Configuration) {
-        //! 此阶段暂时不做登录验证，所以直接构造Configuration包可以跳过登录验证
-        HandleConfiguration();
+        return;  // 服务器列表查询状态完成自动释放连接
     }
 
-    if (m_State == State::Play) { HandlePlay(); }
+    if (Handshake->ClientProtocol != ProtocolVersion) { return; }
+    if (!HandleLogin()) { return; }
+    if (!HandleConfiguration()) { return; }
+    HandlePlay();
 }

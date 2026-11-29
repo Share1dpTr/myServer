@@ -49,12 +49,14 @@ class Protocol {
         Failed,
     };
 
-    enum class State {
-        Handshaking,
-        Status,
-        Login,
-        Configuration,
-        Play,
+    enum class HandshakeIntent : std::uint32_t {
+        Status = 1,  // 查询状态
+        Login  = 2,  // 登录
+    };
+
+    struct HandshakeInfo {
+        std::uint32_t   ClientProtocol;
+        HandshakeIntent Intent;
     };
 
     struct PacketView {
@@ -70,10 +72,10 @@ class Protocol {
      * @note 在复用、修改或销毁缓冲区前用完载荷视图。
      */
     std::optional<PacketView> ReadPacket(std::vector<std::uint8_t>& a_Buffer, KeepAliveState* a_KeepAlive = nullptr);
-    bool           ReadPlayBytes(std::uint8_t*                          a_Data,
-                                 std::size_t                            a_Size,
-                                 std::chrono::steady_clock::time_point& a_PacketDeadline,
-                                 KeepAliveState&                        a_KeepAlive);
+    bool                      ReadPlayBytes(std::uint8_t*                          a_Data,
+                                            std::size_t                            a_Size,
+                                            std::chrono::steady_clock::time_point& a_PacketDeadline,
+                                            KeepAliveState&                        a_KeepAlive);
     bool           CheckPlayReadDeadlines(std::chrono::steady_clock::time_point a_Now, std::chrono::steady_clock::time_point a_PacketDeadline) const;
     PlayTaskResult RunDuePlayTask(std::chrono::steady_clock::time_point a_Now, KeepAliveState& a_KeepAlive);
     std::chrono::steady_clock::time_point NextPlayWakeTime(std::chrono::steady_clock::time_point a_PacketDeadline,
@@ -83,22 +85,21 @@ class Protocol {
     /**
      * @brief 解析客户端发送的握手数据包。
      * @param a_Payload 握手数据包的载荷。
-     * @param a_ClientProtocol 输出参数，用于存储客户端协议版本号。
-     * @return 如果解析成功，则返回 true；否则返回 false。
+     * @return 成功时返回客户端协议版本和握手意图，失败时返回 std::nullopt。
      */
-    bool ParseHandshake(std::span<const std::uint8_t> a_Payload, std::uint32_t& a_ClientProtocol);
+    static std::optional<HandshakeInfo> ParseHandshake(std::span<const std::uint8_t> a_Payload);
 
     // 处理客户端的状态请求和 Ping 请求。
     void HandleStatus();
     bool SendStatusResponse();
 
-    // 处理客户端的登录请求和配置请求。
-    void HandleLogin();
+    // 收到有效的 Login Acknowledged 后返回 true。
+    bool HandleLogin();
     bool ParseLoginStart(std::span<const std::uint8_t> a_Payload, std::string& a_Username, std::array<std::uint8_t, 16>& a_PlayerUUID);
     bool SendLoginSuccess(const std::string& a_Username, const std::array<std::uint8_t, 16>& a_PlayerUUID);
 
-    // 处理客户端的配置请求和已知资源包选择。
-    void HandleConfiguration();
+    // 收到有效的 Finish Configuration 确认后返回 true。
+    bool HandleConfiguration();
     bool IsConfigurationSettings(std::span<const std::uint8_t> a_Payload);
     bool IsConfigurationBrandPayload(std::span<const std::uint8_t> a_Payload);
 
@@ -117,7 +118,6 @@ class Protocol {
     void RunPlayLoop();
 
     int                                      m_Socket;
-    State                                    m_State;
     std::string                              m_StatusResponse;
     std::shared_ptr<const ConfigurationData> m_ConfigurationData;
     std::shared_ptr<World>                   m_World;

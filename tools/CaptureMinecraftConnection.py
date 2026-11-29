@@ -4,6 +4,7 @@
 
 import argparse
 import json
+import math
 import os
 import signal
 import struct
@@ -11,10 +12,14 @@ import subprocess
 import sys
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 
 import ExtractConfigurationSnapshot as minecraft
 
+
+CHUNK_BATCH_RECEIVED = 0x0A  # Play, client -> server
+CHUNK_BATCH_FINISHED = 0x0B  # Play, server -> client
 
 STATUS_NAMES = {
     "client": {0x00: "Status Request", 0x01: "Ping"},
@@ -42,14 +47,14 @@ CONFIGURATION_NAMES = {
 PLAY_NAMES = {
     "client": {
         0x00: "Teleport Confirm",
-        0x0A: "Chunk Batch Received",
+        CHUNK_BATCH_RECEIVED: "Chunk Batch Received",
         0x0C: "Client Tick End",
         0x1B: "Keep Alive",
         0x1E: "Set Player Position and Rotation",
         0x2B: "Player Loaded",
     },
     "server": {
-        0x0B: "Chunk Batch Finished",
+        CHUNK_BATCH_FINISHED: "Chunk Batch Finished",
         0x0C: "Chunk Batch Start",
         0x26: "Game Event",
         0x2B: "Keep Alive",
@@ -71,6 +76,22 @@ def decode_boolean(payload, offset):
     if value not in (0, 1):
         raise ValueError("invalid boolean")
     return bool(value), offset + 1
+
+
+def decode_chunk_batch_rate(payload, offset):
+    if len(payload) - offset != 4:
+        raise ValueError("invalid Chunk Batch Received payload length")
+    rate, = struct.unpack_from(">f", payload, offset)
+    if not math.isfinite(rate) or rate <= 0:
+        raise ValueError(f"invalid desired chunks per tick: {rate}")
+    return rate
+
+
+def decode_chunk_batch_size(payload, offset):
+    size, offset = minecraft.decode_varint(payload, offset)
+    if offset != len(payload):
+        raise ValueError("trailing data in Chunk Batch Finished")
+    return size
 
 
 def decode_packet_fields(payload, packet_id, direction, state):
@@ -244,11 +265,9 @@ def decode_packet_fields(payload, packet_id, direction, state):
                     raise ValueError("trailing data in Teleport Confirm")
                 return [f"teleport_id={teleport_id}"]
 
-            if direction == "client" and packet_id == 0x0A:
-                if len(payload) - offset != 4:
-                    raise ValueError("invalid Chunk Batch Received payload length")
-                batch_size = struct.unpack_from(">f", payload, offset)[0]
-                return [f"desired_batch_size={batch_size}"]
+            if direction == "client" and packet_id == CHUNK_BATCH_RECEIVED:
+                rate = decode_chunk_batch_rate(payload, offset)
+                return [f"desired_chunks_per_tick={rate}"]
 
             if direction == "client" and packet_id == 0x0C:
                 if offset != len(payload):
@@ -280,11 +299,8 @@ def decode_packet_fields(payload, packet_id, direction, state):
                     raise ValueError("trailing data in Player Loaded")
                 return []
 
-            if direction == "server" and packet_id == 0x0B:
-                batch_size, offset = minecraft.decode_varint(payload, offset)
-                if offset != len(payload):
-                    raise ValueError("trailing data in Chunk Batch Finished")
-                return [f"batch_size={batch_size}"]
+            if direction == "server" and packet_id == CHUNK_BATCH_FINISHED:
+                return [f"batch_size={decode_chunk_batch_size(payload, offset)}"]
 
             if direction == "server" and packet_id == 0x0C:
                 if offset != len(payload):
@@ -510,6 +526,43 @@ def describe_packets(packets, direction, next_state, handshake, play_start_order
     return compacted_events
 
 
+def describe_chunk_batch_feedback(client_packets, server_packets, play_start_order):
+    events = [packet for packet in server_packets if packet[2] == CHUNK_BATCH_FINISHED]
+    events.extend(packet for packet in client_packets if packet[2] == CHUNK_BATCH_RECEIVED)
+
+    pending = deque()
+    lines = []
+    for timestamp_ns, record_index, packet_id, payload in sorted(events, key=lambda packet: packet[:2]):
+        if (timestamp_ns, record_index) <= play_start_order:
+            continue
+        _, offset = minecraft.decode_varint(payload, 0)
+        if packet_id == CHUNK_BATCH_FINISHED:
+            try:
+                size = decode_chunk_batch_size(payload, offset)
+            except ValueError:
+                size = None  # Preserve the batch's place in the queue.
+            pending.append((timestamp_ns, size))
+            continue
+
+        # The acknowledgment carries a rate but no batch ID. Match in send order.
+        finished = pending.popleft() if pending else None
+        try:
+            rate = decode_chunk_batch_rate(payload, offset)
+        except ValueError:
+            continue  # The packet timeline reports the decoding error.
+
+        line = f"    [{format_timestamp(timestamp_ns)}] desired_chunks_per_tick={rate}"
+        if finished is None:
+            line += " batch_size=unknown finish_to_ack_ms=unknown"
+        else:
+            finished_ns, size = finished
+            delay_ms = (timestamp_ns - finished_ns) / 1_000_000
+            line += f" batch_size={size if size is not None else 'unknown'} finish_to_ack_ms={delay_ms:.3f}"
+        lines.append(line)
+
+    return lines
+
+
 def analyze_capture(capture_path, port):
     with open(capture_path, "rb") as capture_file:
         flows = minecraft.parse_pcap(capture_file.read(), include_timestamps=True)
@@ -563,6 +616,10 @@ def analyze_capture(capture_path, port):
         else:
             protocol, next_state = handshake
             lines.append(f"  Protocol version: {protocol}")
+        if handshake == (774, 2) and play_start_order is not None:
+            lines.append("  Chunk batch feedback (chunks per tick):")
+            feedback = describe_chunk_batch_feedback(client_packets, server_packets, play_start_order)
+            lines.extend(feedback or ["    No valid Chunk Batch Received packets captured."])
         packet_events = describe_packets(client_packets, "client", next_state, handshake, play_start_order)
         packet_events.extend(describe_packets(server_packets, "server", next_state, handshake, play_start_order))
         for _, _, packet_lines in sorted(packet_events, key=lambda event: (event[0], event[1])):

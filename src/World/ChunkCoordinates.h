@@ -1,17 +1,51 @@
 #pragma once
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 
 /** @brief 区块在世界中的水平坐标，以区块为单位。 */
 struct ChunkCoordinates {
     static constexpr std::int32_t Width = 16;
 
-    std::int32_t X;  ///< X 轴的区块坐标。
-    std::int32_t Z;  ///< Z 轴的区块坐标。
+    std::int32_t X;
+    std::int32_t Z;
 
-    /** @brief 判断两个区块坐标的 X 和 Z 是否都相同。 */
     bool operator==(const ChunkCoordinates&) const = default;
+
+    // 逐轴运算。X 和 Z 的结果都必须在 std::int32_t 的表示范围内。
+    constexpr ChunkCoordinates& operator+=(const ChunkCoordinates& a_Other) noexcept {
+        X += a_Other.X;
+        Z += a_Other.Z;
+        return *this;
+    }
+
+    constexpr ChunkCoordinates& operator-=(const ChunkCoordinates& a_Other) noexcept {
+        X -= a_Other.X;
+        Z -= a_Other.Z;
+        return *this;
+    }
+
+    [[nodiscard]] constexpr ChunkCoordinates operator+(const ChunkCoordinates& a_Other) const noexcept {
+        auto Result = *this;
+        Result += a_Other;
+        return Result;
+    }
+
+    [[nodiscard]] constexpr ChunkCoordinates operator-(const ChunkCoordinates& a_Other) const noexcept {
+        auto Result = *this;
+        Result -= a_Other;
+        return Result;
+    }
+};
+
+struct ChunkCoordinatesHash {
+    std::size_t operator()(ChunkCoordinates a_Coordinates) const noexcept {
+        const auto X = static_cast<std::uint32_t>(a_Coordinates.X);
+        const auto Z = static_cast<std::uint32_t>(a_Coordinates.Z);
+        return std::hash<std::uint64_t>{}((static_cast<std::uint64_t>(X) << 32) | Z);
+    }
 };
 
 /** @brief 世界方块坐标在单个水平轴上的区块位置。 */

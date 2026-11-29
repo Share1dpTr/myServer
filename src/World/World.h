@@ -27,10 +27,6 @@ class World {
     [[nodiscard]] bool SetBlock(std::int32_t a_X, std::int32_t a_Y, std::int32_t a_Z, BlockType a_Block);
 
    private:
-    struct ChunkCoordinatesHash {
-        std::size_t operator()(ChunkCoordinates a_Coordinates) const noexcept;
-    };
-
     /** @pre 调用方必须持有 m_Mutex，并在释放锁前用完返回的引用。 */
     ChunkData& GetOrGenerateChunk(ChunkCoordinates a_Coordinates);
 

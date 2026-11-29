@@ -21,7 +21,7 @@ class ChunkBatchScheduler {
     /**
      * @brief 确认上一批并更新后续发送速率。没有待确认批次时忽略反馈。
      * @param[in] a_DesiredChunksPerTick 客户端期望每游戏刻接收的区块数，可以是小数。
-     * @pre 调用方已校验速率为有限正数。调度器会将其限制在 0.01～9 之间。
+     * @pre 调用方已校验速率为有限正数。调度器会将其限制在允许的速率范围内。
      */
     void Acknowledge(float a_DesiredChunksPerTick);
 
@@ -66,7 +66,7 @@ class ChunkBatchScheduler {
      */
     double BatchQuota() const;
 
-    static constexpr double MaxChunksPerTick = 9.0;  // 每刻发送速率的上限，也是首批使用的默认速率。
+    static constexpr double MaxChunksPerTick = 17.0f * 17.0f;  // 每刻发送速率的上限，也是首批使用的默认速率。
 
     std::vector<ChunkCoordinates>    m_PendingChunks;                                    // 待发送的区块坐标，队首优先发送。
     Clock::time_point                m_LastBatchStartedAt   = Clock::time_point::min();  // 上一批开始发送的时间，最小值表示尚未发送过。

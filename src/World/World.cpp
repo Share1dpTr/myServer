@@ -2,14 +2,6 @@
 
 #include "FlatWorld.h"
 
-#include <functional>
-
-std::size_t World::ChunkCoordinatesHash::operator()(ChunkCoordinates a_Coordinates) const noexcept {
-    const auto X = static_cast<std::uint32_t>(a_Coordinates.X);
-    const auto Z = static_cast<std::uint32_t>(a_Coordinates.Z);
-    return std::hash<std::uint64_t>{}((static_cast<std::uint64_t>(X) << 32) | Z);
-}
-
 ChunkData& World::GetOrGenerateChunk(ChunkCoordinates a_Coordinates) {
     const auto Existing = m_Chunks.find(a_Coordinates);
     if (Existing != m_Chunks.end()) { return Existing->second; }

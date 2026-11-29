@@ -535,9 +535,9 @@ bool Protocol::HandleKeepAliveResponse(std::span<const std::uint8_t> a_Payload, 
 
 bool Protocol::HandleChunkBatchReceived(std::span<const std::uint8_t> a_Payload) {
     std::size_t Offset               = 0;
-    float       DesiredChunksPerTick = 0.0F;
+    float       DesiredChunksPerTick = 0.0f;
     if (!PacketDecoding::ReadFloat32(a_Payload, Offset, DesiredChunksPerTick) || (Offset != a_Payload.size()) ||
-        !std::isfinite(DesiredChunksPerTick) || (DesiredChunksPerTick <= 0.0F)) {
+        !std::isfinite(DesiredChunksPerTick) || (DesiredChunksPerTick <= 0.0f)) {
         return false;
     }
 

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <unordered_set>
 #include <vector>
 
 /** @brief 管理单个连接的视区中心、已发送区块和待发批次。 */
@@ -19,7 +20,7 @@ class ChunkView {
     [[nodiscard]] bool                            HasSentChunk(ChunkCoordinates a_Chunk) const;
 
     /**
-     * @brief 更新视区，保留仍在范围内的已发区块，并重建待发队列。
+     * @brief 更新视区，保留仍在范围内的已发区块，并从新中心向外逐圈重建待发队列。
      * @pre 中心在两个轴上加减 ViewDistance 后仍在区块坐标的表示范围内。
      * @return 离开视区且需要通知客户端卸载的区块，按原发送顺序排列。
      */
@@ -28,7 +29,7 @@ class ChunkView {
     /**
      * @brief 确认上一批并更新后续发送速率。没有待确认批次时忽略反馈。
      * @param[in] a_DesiredChunksPerTick 客户端期望每游戏刻接收的区块数，可以是小数。
-     * @pre 调用方已校验速率为有限正数。调度器会将其限制在 0.01～9 之间。
+     * @pre 调用方已校验速率为有限正数。
      */
     void AcknowledgeBatch(float a_DesiredChunksPerTick);
 
@@ -45,7 +46,8 @@ class ChunkView {
     void MarkBatchSent(std::span<const ChunkCoordinates> a_Chunks, Clock::time_point a_StartedAt, Clock::time_point a_FinishedAt);
 
    private:
-    std::optional<ChunkCoordinates> m_Center;
-    std::vector<ChunkCoordinates>   m_SentChunks;  // 已发送区块
-    ChunkBatchScheduler             m_Batches;
+    std::optional<ChunkCoordinates>                            m_Center;
+    std::vector<ChunkCoordinates>                              m_SentChunks;  // 已发送区块
+    std::unordered_set<ChunkCoordinates, ChunkCoordinatesHash> m_SentInView;
+    ChunkBatchScheduler                                        m_Batches;
 };

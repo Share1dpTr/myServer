@@ -9,36 +9,37 @@ std::optional<ChunkCoordinates> ChunkView::Center() const {
 }
 
 bool ChunkView::HasSentChunk(ChunkCoordinates a_Chunk) const {
-    return std::ranges::find(m_SentChunks, a_Chunk) != m_SentChunks.end();
+    return m_SentInView.contains(a_Chunk);
 }
 
 std::vector<ChunkCoordinates> ChunkView::MoveCenter(ChunkCoordinates a_Center) {
+    constexpr auto                ChunkDiameter = ViewDistance * 2 + 1;
     std::vector<ChunkCoordinates> UnloadedChunks;
-
     std::erase_if(m_SentChunks, [&](const auto& Chunk) {
-        const auto OffsetX = std::int64_t{Chunk.X} - a_Center.X;
-        const auto OffsetZ = std::int64_t{Chunk.Z} - a_Center.Z;
+        const auto OffsetX = static_cast<std::int64_t>(Chunk.X) - a_Center.X;
+        const auto OffsetZ = static_cast<std::int64_t>(Chunk.Z) - a_Center.Z;
 
         if ((std::abs(OffsetX) <= ViewDistance) && (std::abs(OffsetZ) <= ViewDistance)) { return false; }
 
         UnloadedChunks.push_back(Chunk);
+        m_SentInView.erase(Chunk);
         return true;
     });
 
-    constexpr auto                ChunkDiameter = ViewDistance * 2 + 1;
     std::vector<ChunkCoordinates> PendingChunks;
     PendingChunks.reserve(ChunkDiameter * ChunkDiameter - m_SentChunks.size());
 
-    // 中心优先，其余区块按 Z、X 顺序发送。
-    if (!HasSentChunk(a_Center)) { PendingChunks.push_back(a_Center); }
+    const auto QueueIfUnsent = [&](std::int32_t a_OffsetX, std::int32_t a_OffsetZ) {
+        const auto Chunk = a_Center + ChunkCoordinates{a_OffsetX, a_OffsetZ};
+        if (!HasSentChunk(Chunk)) { PendingChunks.push_back(Chunk); }
+    };
 
-    for (std::int32_t OffsetZ = -ViewDistance; OffsetZ <= ViewDistance; ++OffsetZ) {
-        for (std::int32_t OffsetX = -ViewDistance; OffsetX <= ViewDistance; ++OffsetX) {
-            const ChunkCoordinates Chunk{a_Center.X + OffsetX, a_Center.Z + OffsetZ};
-
-            if ((Chunk == a_Center) || HasSentChunk(Chunk)) { continue; }
-            PendingChunks.push_back(Chunk);
-        }
+    // 从中心向外，每圈只遍历方形边界。同一圈按 Z、X 的顺序加入队列。
+    QueueIfUnsent(0, 0);
+    for (std::int32_t Radius = 1; Radius <= ViewDistance; ++Radius) {
+        for (std::int32_t X = -Radius; X <= Radius; ++X) { QueueIfUnsent(X, -Radius); }
+        for (std::int32_t Z = -Radius + 1; Z < Radius; ++Z) { QueueIfUnsent(-Radius, Z), QueueIfUnsent(Radius, Z); }
+        for (std::int32_t X = -Radius; X <= Radius; ++X) { QueueIfUnsent(X, Radius); }
     }
 
     m_Batches.SetPendingChunks(std::move(PendingChunks));
@@ -64,5 +65,6 @@ std::span<const ChunkCoordinates> ChunkView::DueBatch(Clock::time_point a_Now) c
 
 void ChunkView::MarkBatchSent(std::span<const ChunkCoordinates> a_Chunks, Clock::time_point a_StartedAt, Clock::time_point a_FinishedAt) {
     m_SentChunks.insert(m_SentChunks.end(), a_Chunks.begin(), a_Chunks.end());
+    m_SentInView.insert(a_Chunks.begin(), a_Chunks.end());
     m_Batches.MarkBatchSent(a_Chunks.size(), a_StartedAt, a_FinishedAt);
 }

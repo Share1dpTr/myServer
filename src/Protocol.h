@@ -57,13 +57,19 @@ class Protocol {
         Play,
     };
 
+    struct PacketView {
+        std::uint32_t                 Id;
+        std::span<const std::uint8_t> Payload;
+    };
+
     /**
-     * @brief 从套接字中读取一个完整的 Minecraft 数据包。
-     * @param[out] a_Packet 输出参数，用于存储读取到的数据包字节流
-     * @param[in] a_KeepAlive Play 阶段的心跳状态，读取期间也会检查其截止时间
-     * @return 如果成功读取到一个完整的数据包，则返回 true；否则返回 false
+     * @brief 从套接字读取一个完整的 Minecraft 数据包，并拆出包 ID 和载荷。
+     * @param[in,out] a_Buffer 持有包 ID 和载荷的缓冲区，可供下次读取复用。
+     * @param[in] a_KeepAlive Play 阶段的心跳状态，读取期间也会检查其截止时间。
+     * @return 成功时返回包 ID 和载荷视图，读取或解码失败时返回 std::nullopt。
+     * @note 在复用、修改或销毁缓冲区前用完载荷视图。
      */
-    bool           ReadPacket(std::vector<std::uint8_t>& a_Packet, KeepAliveState* a_KeepAlive = nullptr);
+    std::optional<PacketView> ReadPacket(std::vector<std::uint8_t>& a_Buffer, KeepAliveState* a_KeepAlive = nullptr);
     bool           ReadPlayBytes(std::uint8_t*                          a_Data,
                                  std::size_t                            a_Size,
                                  std::chrono::steady_clock::time_point& a_PacketDeadline,
@@ -76,11 +82,11 @@ class Protocol {
 
     /**
      * @brief 解析客户端发送的握手数据包。
-     * @param a_Packet 握手数据包的字节数据。
+     * @param a_Payload 握手数据包的载荷。
      * @param a_ClientProtocol 输出参数，用于存储客户端协议版本号。
      * @return 如果解析成功，则返回 true；否则返回 false。
      */
-    bool ParseHandshake(const std::vector<std::uint8_t>& a_Packet, std::uint32_t& a_ClientProtocol);
+    bool ParseHandshake(std::span<const std::uint8_t> a_Payload, std::uint32_t& a_ClientProtocol);
 
     // 处理客户端的状态请求和 Ping 请求。
     void HandleStatus();
@@ -88,15 +94,13 @@ class Protocol {
 
     // 处理客户端的登录请求和配置请求。
     void HandleLogin();
-    bool ParseLoginStart(const std::vector<std::uint8_t>& a_Packet, std::string& a_Username, std::array<std::uint8_t, 16>& a_PlayerUUID);
+    bool ParseLoginStart(std::span<const std::uint8_t> a_Payload, std::string& a_Username, std::array<std::uint8_t, 16>& a_PlayerUUID);
     bool SendLoginSuccess(const std::string& a_Username, const std::array<std::uint8_t, 16>& a_PlayerUUID);
-    bool IsLoginAcknowledged(const std::vector<std::uint8_t>& a_Packet);
 
     // 处理客户端的配置请求和已知资源包选择。
     void HandleConfiguration();
-    bool IsConfigurationSettings(const std::vector<std::uint8_t>& a_Packet);
-    bool IsConfigurationBrandPayload(const std::vector<std::uint8_t>& a_Packet);
-    bool IsFinishConfigurationAcknowledged(const std::vector<std::uint8_t>& a_Packet);
+    bool IsConfigurationSettings(std::span<const std::uint8_t> a_Payload);
+    bool IsConfigurationBrandPayload(std::span<const std::uint8_t> a_Payload);
 
     // 初始化最小世界，并保持 Play 阶段连接。
     void HandlePlay();

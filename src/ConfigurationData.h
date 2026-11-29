@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -33,7 +34,7 @@ class ConfigurationData {
     const std::vector<std::uint8_t>&              GetTagsPacket() const;
     const std::vector<std::uint8_t>&              GetFinishConfigurationPacket() const;
 
-    bool IsKnownPacksResponse(const std::vector<std::uint8_t>& a_Packet) const;
+    bool IsKnownPacksResponsePayload(std::span<const std::uint8_t> a_Payload) const;
 
    private:
     std::vector<std::uint8_t>              m_FeatureFlagsPacket;

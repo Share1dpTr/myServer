@@ -74,7 +74,7 @@ constexpr auto KeepAliveInterval        = std::chrono::seconds(15);
 constexpr auto KeepAliveResponseTimeout = std::chrono::seconds(30);
 constexpr auto PlayPacketReadTimeout    = std::chrono::seconds(5);
 
-bool ReadBoolean(const std::vector<std::uint8_t>& a_Input, std::size_t& a_Offset) {
+bool ReadBoolean(std::span<const std::uint8_t> a_Input, std::size_t& a_Offset) {
     if (a_Offset >= a_Input.size()) { return false; }
     return a_Input[a_Offset++] <= 1;
 }
@@ -213,9 +213,10 @@ bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::ti
     }
 }
 
-bool Protocol::ReadPacket(std::vector<std::uint8_t>& a_Packet, KeepAliveState* a_KeepAlive) {
-    auto       PacketDeadline = Clock::time_point::max();  // 一个包共用一个Deadline
-    const auto ReadBytes      = [&](std::uint8_t* a_Data, std::size_t a_Size) {
+std::optional<Protocol::PacketView> Protocol::ReadPacket(std::vector<std::uint8_t>& a_Buffer, KeepAliveState* a_KeepAlive) {
+    auto PacketDeadline = Clock::time_point::max();  // 一个包共用一个Deadline
+
+    const auto ReadBytes = [&](std::uint8_t* a_Data, std::size_t a_Size) {
         if (a_KeepAlive == nullptr) { return ReadExact(m_Socket, a_Data, a_Size); }
 
         return ReadPlayBytes(a_Data, a_Size, PacketDeadline, *a_KeepAlive);
@@ -224,16 +225,22 @@ bool Protocol::ReadPacket(std::vector<std::uint8_t>& a_Packet, KeepAliveState* a
     // 逐字节读取长度前缀，最高位为 0 时停止，避免提前读取包体。
     std::array<std::uint8_t, PacketDecoding::MaxVarIntBytes> Prefix{};
     for (std::size_t Index = 0; Index < Prefix.size(); ++Index) {
-        if (!ReadBytes(&Prefix[Index], 1)) { return false; }
+        if (!ReadBytes(&Prefix[Index], 1)) { return std::nullopt; }
         if ((Prefix[Index] & 0x80) == 0) {
             std::size_t   Offset = 0;
             std::uint32_t Length = 0;
-            if (!ReadVarInt(std::span(Prefix).first(Index + 1), Offset, Length) || (Length == 0) || (Length > MaxPacketSize)) { return false; }
-            a_Packet.resize(Length);
-            return ReadBytes(a_Packet.data(), a_Packet.size());
+
+            if (!ReadVarInt(std::span(Prefix).first(Index + 1), Offset, Length) || (Length == 0) || (Length > MaxPacketSize)) { return std::nullopt; }
+            a_Buffer.resize(Length);
+            if (!ReadBytes(a_Buffer.data(), a_Buffer.size())) { return std::nullopt; }
+
+            Offset                 = 0;
+            std::uint32_t PacketId = 0;
+            if (!ReadVarInt(a_Buffer, Offset, PacketId)) { return std::nullopt; }
+            return PacketView{PacketId, std::span<const std::uint8_t>(a_Buffer).subspan(Offset)};
         }
     }
-    return false;
+    return std::nullopt;
 }
 
 bool Protocol::SendPacket(const std::vector<std::uint8_t>& a_Payload) {
@@ -244,24 +251,21 @@ bool Protocol::SendPacket(const std::vector<std::uint8_t>& a_Payload) {
     return SendExact(m_Socket, Packet.data(), Packet.size());
 }
 
-bool Protocol::ParseHandshake(const std::vector<std::uint8_t>& a_Packet, std::uint32_t& a_ClientProtocol) {
+bool Protocol::ParseHandshake(std::span<const std::uint8_t> a_Payload, std::uint32_t& a_ClientProtocol) {
     // Minecraft 握手数据包格式：
-    // [Packet ID: VarInt = 0]
     // [Protocol Version: VarInt] Minecraft 1.21.11 使用协议号 774。
     // ![Server Address: String = VarInt 长度 + UTF-8 字节] 用户填写的服务器地址，长度最大为 255 字节
     // ![Server Port: Unsigned Short = 2 字节，大端] 默认端口 25565
     // [Next State: VarInt]   // 1 = status（查状态），2 = login（登录）
 
     std::size_t      Offset    = 0;
-    std::uint32_t    PacketId  = 0;
     std::uint32_t    NextState = 0;
     std::uint16_t    Port      = 0;
     std::string_view Address;
 
     // 跳过地址字符串和端口
-    if (!ReadVarInt(a_Packet, Offset, PacketId) || (PacketId != ServerboundHandshake) || !ReadVarInt(a_Packet, Offset, a_ClientProtocol) ||
-        !ReadString(a_Packet, Offset, MaxServerAddressLength, Address) || !PacketDecoding::ReadBigEndian(a_Packet, Offset, Port) ||
-        !ReadVarInt(a_Packet, Offset, NextState) || (Offset != a_Packet.size())) {
+    if (!ReadVarInt(a_Payload, Offset, a_ClientProtocol) || !ReadString(a_Payload, Offset, MaxServerAddressLength, Address) ||
+        !PacketDecoding::ReadBigEndian(a_Payload, Offset, Port) || !ReadVarInt(a_Payload, Offset, NextState) || (Offset != a_Payload.size())) {
         return false;
     }
 
@@ -290,19 +294,15 @@ bool Protocol::SendStatusResponse() {
  * 当客户端在状态界面点击「Ping」按钮时，客户端会发送 Ping
  */
 void Protocol::HandleStatus() {
-    std::vector<std::uint8_t> Packet;
-    while (ReadPacket(Packet)) {
-        std::size_t   Offset   = 0;
-        std::uint32_t PacketId = 0;
-        if (!ReadVarInt(Packet, Offset, PacketId)) { return; }
-
-        if ((PacketId == ServerboundStatusRequest) && (Offset == Packet.size())) {
+    std::vector<std::uint8_t> Buffer;
+    while (const auto Packet = ReadPacket(Buffer)) {
+        if ((Packet->Id == ServerboundStatusRequest) && Packet->Payload.empty()) {
             if (!SendStatusResponse()) { return; }
-        } else if ((PacketId == ServerboundPingRequest) && (Packet.size() == Offset + sizeof(std::uint64_t))) {
+        } else if ((Packet->Id == ServerboundPingRequest) && (Packet->Payload.size() == sizeof(std::uint64_t))) {
             // 处理 Ping 请求数据包，并将客户端的 8 字节时间戳原样回传。
             std::vector<std::uint8_t> Pong;
             AppendVarInt(Pong, ClientboundPong);
-            Pong.insert(Pong.end(), Packet.begin() + static_cast<std::ptrdiff_t>(Offset), Packet.end());
+            Pong.insert(Pong.end(), Packet->Payload.begin(), Packet->Payload.end());
             SendPacket(Pong);
             return;
         } else {
@@ -311,25 +311,23 @@ void Protocol::HandleStatus() {
     }
 }
 
-bool Protocol::ParseLoginStart(const std::vector<std::uint8_t>& a_Packet, std::string& a_Username, std::array<std::uint8_t, 16>& a_PlayerUUID) {
-    std::size_t      Offset   = 0;
-    std::uint32_t    PacketId = 0;
+bool Protocol::ParseLoginStart(std::span<const std::uint8_t> a_Payload, std::string& a_Username, std::array<std::uint8_t, 16>& a_PlayerUUID) {
+    std::size_t      Offset = 0;
     std::string_view Username;
 
-    //   [包 ID: 0x00]
     //   [用户名长度]
     //   [用户名]
     //   [16 字节 UUID]
 
-    if (!ReadVarInt(a_Packet, Offset, PacketId) || (PacketId != ServerboundLoginStart) ||
-        !ReadString(a_Packet, Offset, MaxUsernameLength, Username) || !IsValidUsername(Username) ||
-        (a_Packet.size() - Offset != a_PlayerUUID.size())) {
+    if (!ReadString(a_Payload, Offset, MaxUsernameLength, Username) || !IsValidUsername(Username) ||
+        (a_Payload.size() - Offset != a_PlayerUUID.size())) {
         //! 这里暂时不检查UID，直接赋值
         return false;
     }
 
     a_Username.assign(Username);
-    std::copy_n(a_Packet.begin() + static_cast<std::ptrdiff_t>(Offset), a_PlayerUUID.size(), a_PlayerUUID.begin());
+    const auto UUID = a_Payload.subspan(Offset);
+    std::copy(UUID.begin(), UUID.end(), a_PlayerUUID.begin());
     return true;
 }
 
@@ -345,30 +343,26 @@ bool Protocol::SendLoginSuccess(const std::string& a_Username, const std::array<
     return SendPacket(Payload);
 }
 
-bool Protocol::IsLoginAcknowledged(const std::vector<std::uint8_t>& a_Packet) {
-    std::size_t   Offset   = 0;
-    std::uint32_t PacketId = 0;
-    return ReadVarInt(a_Packet, Offset, PacketId) && (PacketId == ServerboundLoginAcknowledged) && (Offset == a_Packet.size());
-}
-
 void Protocol::HandleLogin() {
-    std::vector<std::uint8_t>    Packet;
+    std::vector<std::uint8_t>    Buffer;
     std::array<std::uint8_t, 16> PlayerUUID{};
     std::string                  Username;
 
-    if (!ReadPacket(Packet) || !ParseLoginStart(Packet, Username, PlayerUUID) || !SendLoginSuccess(Username, PlayerUUID)) { return; }
+    if (const auto Start = ReadPacket(Buffer); !Start || (Start->Id != ServerboundLoginStart) ||
+                                               !ParseLoginStart(Start->Payload, Username, PlayerUUID) || !SendLoginSuccess(Username, PlayerUUID)) {
+        return;
+    }
 
     // Login Success 后客户端会发送 Login Acknowledged。
-    if (!ReadPacket(Packet) || !IsLoginAcknowledged(Packet)) { return; }
+    if (const auto Ack = ReadPacket(Buffer); !Ack || (Ack->Id != ServerboundLoginAcknowledged) || !Ack->Payload.empty()) { return; }
 
     m_Session.Username   = std::move(Username);
     m_Session.PlayerUUID = PlayerUUID;
     m_State              = State::Configuration;
 }
 
-bool Protocol::IsConfigurationSettings(const std::vector<std::uint8_t>& a_Packet) {
+bool Protocol::IsConfigurationSettings(std::span<const std::uint8_t> a_Payload) {
     // Minecraft 配置设置数据包格式：
-    // [Packet ID: VarInt = 0x00]
     // [Locale: String]          语言标识，VarInt 字节长度 + UTF-8 字节
     // [View Distance: Byte]     客户端视距设置
     // [Chat Mode: VarInt]       聊天模式，0 = enabled, 1 = commands only, 2 = hidden
@@ -380,45 +374,33 @@ bool Protocol::IsConfigurationSettings(const std::vector<std::uint8_t>& a_Packet
     // [Particle Status: VarInt]
 
     std::size_t      Offset         = 0;
-    std::uint32_t    PacketId       = 0;
     std::uint32_t    ChatMode       = 0;
     std::uint32_t    MainHand       = 0;
     std::uint32_t    ParticleStatus = 0;
     std::string_view Locale;
 
-    if (!ReadVarInt(a_Packet, Offset, PacketId) || (PacketId != ServerboundConfigurationSettings) ||
-        !ReadString(a_Packet, Offset, MaxLocaleLength, Locale) || (Offset >= a_Packet.size())) {
-        return false;
-    }
+    if (!ReadString(a_Payload, Offset, MaxLocaleLength, Locale) || (Offset >= a_Payload.size())) { return false; }
 
     ++Offset;  // TODO:跳过视距设置
-    if (!ReadVarInt(a_Packet, Offset, ChatMode) || !ReadBoolean(a_Packet, Offset) || (Offset >= a_Packet.size())) { return false; }
+    if (!ReadVarInt(a_Payload, Offset, ChatMode) || !ReadBoolean(a_Payload, Offset) || (Offset >= a_Payload.size())) { return false; }
 
     ++Offset;  // TODO:跳过显示的皮肤部件设置
-    if (!ReadVarInt(a_Packet, Offset, MainHand) || !ReadBoolean(a_Packet, Offset) || !ReadBoolean(a_Packet, Offset) ||
-        !ReadVarInt(a_Packet, Offset, ParticleStatus)) {
+    if (!ReadVarInt(a_Payload, Offset, MainHand) || !ReadBoolean(a_Payload, Offset) || !ReadBoolean(a_Payload, Offset) ||
+        !ReadVarInt(a_Payload, Offset, ParticleStatus)) {
         return false;
     }
 
-    return (ChatMode <= 2) && (MainHand <= 1) && (ParticleStatus <= 2) && (Offset == a_Packet.size());
+    return (ChatMode <= 2) && (MainHand <= 1) && (ParticleStatus <= 2) && (Offset == a_Payload.size());
 }
 
-bool Protocol::IsConfigurationBrandPayload(const std::vector<std::uint8_t>& a_Packet) {
+bool Protocol::IsConfigurationBrandPayload(std::span<const std::uint8_t> a_Payload) {
     static constexpr std::string_view BrandChannel = "minecraft:brand";
 
-    std::size_t      Offset   = 0;
-    std::uint32_t    PacketId = 0;
+    std::size_t      Offset = 0;
     std::string_view Channel;
     std::string_view Brand;
-    return ReadVarInt(a_Packet, Offset, PacketId) && (PacketId == ServerboundConfigurationCustomPayload) &&
-           ReadString(a_Packet, Offset, BrandChannel.size(), Channel) && (Channel == BrandChannel) &&
-           ReadString(a_Packet, Offset, MaxBrandNameLength, Brand) && (Offset == a_Packet.size());
-}
-
-bool Protocol::IsFinishConfigurationAcknowledged(const std::vector<std::uint8_t>& a_Packet) {
-    std::size_t   Offset   = 0;
-    std::uint32_t PacketId = 0;
-    return ReadVarInt(a_Packet, Offset, PacketId) && (PacketId == ServerboundFinishConfiguration) && (Offset == a_Packet.size());
+    return ReadString(a_Payload, Offset, BrandChannel.size(), Channel) && (Channel == BrandChannel) &&
+           ReadString(a_Payload, Offset, MaxBrandNameLength, Brand) && (Offset == a_Payload.size());
 }
 
 void Protocol::HandleConfiguration() {
@@ -427,24 +409,19 @@ void Protocol::HandleConfiguration() {
         return;
     }
 
-    std::vector<std::uint8_t> Packet;
+    std::vector<std::uint8_t> Buffer;
     bool                      ReceivedKnownPacksResponse = false;  // 是否收到客户端的已知资源包选择响应。
 
-    while (ReadPacket(Packet)) {
-        std::size_t   Offset   = 0;
-        std::uint32_t PacketId = 0;
-
-        if (!ReadVarInt(Packet, Offset, PacketId)) { return; }
-
-        if (PacketId == ServerboundConfigurationSettings) {
-            if (!IsConfigurationSettings(Packet)) { return; }
-        } else if (PacketId == ServerboundConfigurationCustomPayload) {
-            if (!IsConfigurationBrandPayload(Packet)) {
+    while (const auto Packet = ReadPacket(Buffer)) {
+        if (Packet->Id == ServerboundConfigurationSettings) {
+            if (!IsConfigurationSettings(Packet->Payload)) { return; }
+        } else if (Packet->Id == ServerboundConfigurationCustomPayload) {
+            if (!IsConfigurationBrandPayload(Packet->Payload)) {
                 std::cerr << "Client sent an invalid Configuration brand payload.\n";
                 return;
             }
-        } else if (PacketId == ServerboundSelectKnownPacks) {
-            if (!m_ConfigurationData->IsKnownPacksResponse(Packet)) {
+        } else if (Packet->Id == ServerboundSelectKnownPacks) {
+            if (!m_ConfigurationData->IsKnownPacksResponsePayload(Packet->Payload)) {
                 std::cerr << "Client sent an invalid Select Known Packs response.\n";
                 return;
             }
@@ -461,7 +438,7 @@ void Protocol::HandleConfiguration() {
     }
     if (!SendPacket(m_ConfigurationData->GetTagsPacket()) || !SendPacket(m_ConfigurationData->GetFinishConfigurationPacket())) { return; }
 
-    if (!ReadPacket(Packet) || !IsFinishConfigurationAcknowledged(Packet)) { return; }
+    if (const auto Ack = ReadPacket(Buffer); !Ack || (Ack->Id != ServerboundFinishConfiguration) || !Ack->Payload.empty()) { return; }
 
     m_State = State::Play;
 }
@@ -599,16 +576,10 @@ bool Protocol::DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std:
 
 void Protocol::RunPlayLoop() {
     KeepAliveState            KeepAlive{Clock::now() + KeepAliveInterval, std::nullopt};
-    std::vector<std::uint8_t> Packet;
+    std::vector<std::uint8_t> Buffer;
 
-    while (ReadPacket(Packet, &KeepAlive)) {
-        std::size_t   Offset   = 0;
-        std::uint32_t PacketId = 0;
-
-        if (!ReadVarInt(Packet, Offset, PacketId)) { return; }
-
-        const auto Payload = std::span<const std::uint8_t>(Packet).subspan(Offset);
-        if (!DispatchPlayPacket(PacketId, Payload, KeepAlive)) { return; }
+    while (const auto Packet = ReadPacket(Buffer, &KeepAlive)) {
+        if (!DispatchPlayPacket(Packet->Id, Packet->Payload, KeepAlive)) { return; }
     }
 }
 
@@ -620,11 +591,14 @@ void Protocol::Handle() {
         return;
     }
 
-    std::vector<std::uint8_t> Packet;
+    std::vector<std::uint8_t> Buffer;
     std::uint32_t             ClientProtocol = 0;
 
     // 读取客户端发送的第一个数据包（握手数据包）
-    if (!ReadPacket(Packet) || !ParseHandshake(Packet, ClientProtocol)) { return; }
+    if (const auto Handshake = ReadPacket(Buffer);
+        !Handshake || (Handshake->Id != ServerboundHandshake) || !ParseHandshake(Handshake->Payload, ClientProtocol)) {
+        return;
+    }
 
     if (m_State == State::Status) {
         HandleStatus();

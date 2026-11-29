@@ -24,14 +24,13 @@ constexpr std::size_t   SnapshotHeaderSize      = 14;
 constexpr std::size_t   MaximumSnapshotSize     = 64 * 1024 * 1024;
 constexpr std::uint32_t MaximumPacketCount      = 4096;
 constexpr std::uint32_t MaximumPacketSize       = 1024 * 1024;
-constexpr std::uint32_t ServerboundKnownPacksId = 0x07;
 constexpr std::uint32_t ClientboundFeatureFlags = 0x0c;
 constexpr std::uint32_t ClientboundTags         = 0x0d;
 constexpr std::uint32_t ClientboundKnownPacksId = 0x0e;
 constexpr std::uint32_t ClientboundRegistryData = 0x07;
 constexpr std::uint32_t ClientboundFinishConfig = 0x03;
 
-bool ReadString(const std::vector<std::uint8_t>& a_Input, std::size_t& a_Offset, std::string& a_Value) {
+bool ReadString(std::span<const std::uint8_t> a_Input, std::size_t& a_Offset, std::string& a_Value) {
     std::string_view Value;
     if (!PacketDecoding::ReadString(a_Input, a_Offset, 32767, Value)) { return false; }
 
@@ -145,23 +144,19 @@ bool ParseRegistryHeader(const std::vector<std::uint8_t>& a_Packet, std::string&
 
 /**
  * @brief 校验客户端选择的已知资源包是否来自服务器提供的列表。
- * @param a_Packet 客户端发送的 Select Known Packs 响应载荷。
+ * @param a_Payload 客户端发送的 Select Known Packs 响应载荷，从选择数量开始。
  * @param a_OfferedPacks 服务器先前提供给客户端的资源包列表。
  * @return 响应格式有效且所有选择都属于服务器提供的资源包时返回 true，否则返回 false。
  *
  * 函数按包中的顺序读取每个资源包，并要求选择数量不超过服务器提供的数量。
  * 重复或未提供的资源包会被拒绝；完全消费载荷后再进行顺序匹配。
  */
-bool ParseKnownPacksResponse(const std::vector<std::uint8_t>& a_Packet, const std::vector<ConfigurationData::KnownPack>& a_OfferedPacks) {
-    std::size_t   Offset   = 0;
-    std::uint32_t PacketId = 0;
-    std::uint32_t Count    = 0;
+bool ParseKnownPacksResponse(std::span<const std::uint8_t> a_Payload, const std::vector<ConfigurationData::KnownPack>& a_OfferedPacks) {
+    std::size_t   Offset = 0;
+    std::uint32_t Count  = 0;
 
-    // 读取包 ID 和选择数量，并确保数量不会超过服务器提供的资源包数。
-    if (!ReadPacketId(a_Packet, PacketId, Offset) || (PacketId != ServerboundKnownPacksId) || !ReadVarInt(a_Packet, Offset, Count) ||
-        (Count > a_OfferedPacks.size())) {
-        return false;
-    }
+    // 读取选择数量，并确保数量不会超过服务器提供的资源包数。
+    if (!ReadVarInt(a_Payload, Offset, Count) || (Count > a_OfferedPacks.size())) { return false; }
 
     std::vector<ConfigurationData::KnownPack> SelectedPacks;
     SelectedPacks.reserve(Count);
@@ -169,15 +164,15 @@ bool ParseKnownPacksResponse(const std::vector<std::uint8_t>& a_Packet, const st
     // 逐项读取客户端选择的 namespace、name 和 version。
     for (std::uint32_t Index = 0; Index < Count; ++Index) {
         ConfigurationData::KnownPack Pack;
-        if (!ReadString(a_Packet, Offset, Pack.Namespace) || !ReadString(a_Packet, Offset, Pack.Name) ||
-            !ReadString(a_Packet, Offset, Pack.Version)) {
+        if (!ReadString(a_Payload, Offset, Pack.Namespace) || !ReadString(a_Payload, Offset, Pack.Name) ||
+            !ReadString(a_Payload, Offset, Pack.Version)) {
             return false;
         }
         SelectedPacks.push_back(std::move(Pack));
     }
 
     // 必须完全解析载荷，不能有额外字节。
-    if (Offset != a_Packet.size()) { return false; }
+    if (Offset != a_Payload.size()) { return false; }
 
     // 每个选择都必须存在于服务器提供的列表中按序选取，并且不能重复选择。
     auto Offered = a_OfferedPacks.begin();
@@ -321,6 +316,6 @@ const std::vector<std::uint8_t>& ConfigurationData::GetFinishConfigurationPacket
     return m_FinishConfigurationPacket;
 }
 
-bool ConfigurationData::IsKnownPacksResponse(const std::vector<std::uint8_t>& a_Packet) const {
-    return ParseKnownPacksResponse(a_Packet, m_KnownPacks);
+bool ConfigurationData::IsKnownPacksResponsePayload(std::span<const std::uint8_t> a_Payload) const {
+    return ParseKnownPacksResponse(a_Payload, m_KnownPacks);
 }

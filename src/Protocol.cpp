@@ -9,6 +9,7 @@
 #include "Protocol/ChunkDataSerializer.h"
 #include "Protocol/PacketDecoding.h"
 #include "Protocol/PacketEncoding.h"
+#include "Protocol/PacketReader.h"
 #include "Protocol/PlayPacketEncoder.h"
 #include "Protocol/PlayerActionDecoder.h"
 #include "Protocol/PlayerMovementDecoder.h"
@@ -40,11 +41,10 @@ using PacketDecoding::ReadString;
 using PacketDecoding::ReadVarInt;
 using PacketEncoding::AppendVarInt;
 
-constexpr std::uint32_t MaxPacketSize          = 1024 * 1024;
-constexpr std::size_t   MaxServerAddressLength = 255;
-constexpr std::size_t   MaxUsernameLength      = 16;
-constexpr std::size_t   MaxLocaleLength        = 16;
-constexpr std::size_t   MaxBrandNameLength     = 64;
+constexpr std::size_t MaxServerAddressLength = 255;
+constexpr std::size_t MaxUsernameLength      = 16;
+constexpr std::size_t MaxLocaleLength        = 16;
+constexpr std::size_t MaxBrandNameLength     = 64;
 
 constexpr std::uint32_t ServerboundLoginStart        = 0x00;
 constexpr std::uint32_t ServerboundLoginAcknowledged = 0x03;
@@ -77,30 +77,6 @@ constexpr auto PlayPacketReadTimeout    = std::chrono::seconds(5);
 bool ReadBoolean(std::span<const std::uint8_t> a_Input, std::size_t& a_Offset) {
     if (a_Offset >= a_Input.size()) { return false; }
     return a_Input[a_Offset++] <= 1;
-}
-
-/**
- * @brief 从套接字中读取指定大小的字节数据。
- * @param a_Socket 套接字描述符。
- * @param a_Data 输出缓冲区，用于存储读取的字节数据。
- * @param a_Size 要读取的字节数。
- * @return 如果成功读取指定大小的字节数据，则返回 true；否则返回 false。
- */
-bool ReadExact(int a_Socket, std::uint8_t* a_Data, std::size_t a_Size) {
-    while (a_Size > 0) {
-        const auto BytesRead = recv(a_Socket, a_Data, a_Size, 0);
-        if (BytesRead == 0) { return false; }
-        if (BytesRead < 0) {
-            if (errno == EINTR) {
-                continue;  // 如果调用被中断，则继续读取。
-            }
-            return false;
-        }
-
-        a_Data += BytesRead;  // 移动指针以指向下一个要读取的位置。
-        a_Size -= static_cast<std::size_t>(BytesRead);
-    }
-    return true;
 }
 
 /**
@@ -160,6 +136,7 @@ bool Protocol::CheckPlayReadDeadlines(Clock::time_point a_Now, Clock::time_point
 Protocol::PlayTaskResult Protocol::RunDuePlayTask(Clock::time_point a_Now, KeepAliveState& a_KeepAlive) {
     if (a_Now >= a_KeepAlive.Deadline) {
         if (a_KeepAlive.PendingId) { return PlayTaskResult::Failed; }
+        // 尚未发送过包时候PendingId == std::nullopt, Deadline == max()
 
         const auto Id = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(a_Now.time_since_epoch()).count());
 
@@ -170,76 +147,12 @@ Protocol::PlayTaskResult Protocol::RunDuePlayTask(Clock::time_point a_Now, KeepA
     }
 
     if (a_Now >= m_Session.View.NextBatchTime()) { return SendChunkBatch(a_Now) ? PlayTaskResult::Sent : PlayTaskResult::Failed; }
-    return PlayTaskResult::Idle;
+    return PlayTaskResult::Idle;  // Do nothing
 }
 
 Clock::time_point Protocol::NextPlayWakeTime(Clock::time_point a_PacketDeadline, const KeepAliveState& a_KeepAlive) const {
     const auto& View = m_Session.View;
     return std::min({a_PacketDeadline, a_KeepAlive.Deadline, View.NextBatchTime(), View.AcknowledgmentDeadline()});
-}
-
-bool Protocol::ReadPlayBytes(std::uint8_t* a_Data, std::size_t a_Size, Clock::time_point& a_PacketDeadline, KeepAliveState& a_KeepAlive) {
-    while (true) {
-        const auto Now = Clock::now();
-        if (!CheckPlayReadDeadlines(Now, a_PacketDeadline)) { return false; }
-        if (a_Size == 0) { return true; }
-
-        // 每次读取前处理到期任务，发送成功后重新取时间并检查截止时间。
-        const auto TaskResult = RunDuePlayTask(Now, a_KeepAlive);
-        if (TaskResult == PlayTaskResult::Failed) { return false; }
-        if (TaskResult == PlayTaskResult::Sent) { continue; }
-
-        const auto BytesRead = recv(m_Socket, a_Data, a_Size, MSG_DONTWAIT);
-        if (BytesRead > 0) {
-            // 长度前缀和载荷从首字节起共用一个截止时间。
-            if (a_PacketDeadline == Clock::time_point::max()) { a_PacketDeadline = Now + PlayPacketReadTimeout; }
-            a_Data += BytesRead;
-            a_Size -= static_cast<std::size_t>(BytesRead);
-            continue;  // 操作完刷新时间
-        }
-        if (BytesRead == 0 /*TCP读到EOF*/) { return false; }
-        if (errno == EINTR) { continue; }
-        if ((errno != EAGAIN) && (errno != EWOULDBLOCK)) { return false; }
-
-        const auto WakeTime = NextPlayWakeTime(a_PacketDeadline, a_KeepAlive);
-        const auto WaitTime = std::chrono::ceil<std::chrono::milliseconds>(WakeTime - Clock::now());
-        if (WaitTime.count() <= 0) { continue; }
-
-        pollfd     SocketEvent{m_Socket, POLLIN, 0};
-        const auto PollResult = poll(&SocketEvent, 1, static_cast<int>(WaitTime.count()));
-        if ((PollResult < 0) && (errno != EINTR)) { return false; }
-        if ((PollResult > 0) && ((SocketEvent.revents & (POLLERR | POLLNVAL)) != 0)) { return false; }
-    }
-}
-
-std::optional<Protocol::PacketView> Protocol::ReadPacket(std::vector<std::uint8_t>& a_Buffer, KeepAliveState* a_KeepAlive) {
-    auto PacketDeadline = Clock::time_point::max();  // 一个包共用一个Deadline
-
-    const auto ReadBytes = [&](std::uint8_t* a_Data, std::size_t a_Size) {
-        if (a_KeepAlive == nullptr) { return ReadExact(m_Socket, a_Data, a_Size); }
-
-        return ReadPlayBytes(a_Data, a_Size, PacketDeadline, *a_KeepAlive);
-    };
-
-    // 逐字节读取长度前缀，最高位为 0 时停止，避免提前读取包体。
-    std::array<std::uint8_t, PacketDecoding::MaxVarIntBytes> Prefix{};
-    for (std::size_t Index = 0; Index < Prefix.size(); ++Index) {
-        if (!ReadBytes(&Prefix[Index], 1)) { return std::nullopt; }
-        if ((Prefix[Index] & 0x80) == 0) {
-            std::size_t   Offset = 0;
-            std::uint32_t Length = 0;
-
-            if (!ReadVarInt(std::span(Prefix).first(Index + 1), Offset, Length) || (Length == 0) || (Length > MaxPacketSize)) { return std::nullopt; }
-            a_Buffer.resize(Length);
-            if (!ReadBytes(a_Buffer.data(), a_Buffer.size())) { return std::nullopt; }
-
-            Offset                 = 0;
-            std::uint32_t PacketId = 0;
-            if (!ReadVarInt(a_Buffer, Offset, PacketId)) { return std::nullopt; }
-            return PacketView{PacketId, std::span<const std::uint8_t>(a_Buffer).subspan(Offset)};
-        }
-    }
-    return std::nullopt;
 }
 
 bool Protocol::SendPacket(const std::vector<std::uint8_t>& a_Payload) {
@@ -290,8 +203,8 @@ bool Protocol::SendStatusResponse() {
  * 当客户端在状态界面点击「Ping」按钮时，客户端会发送 Ping
  */
 void Protocol::HandleStatus() {
-    std::vector<std::uint8_t> Buffer;
-    while (const auto Packet = ReadPacket(Buffer)) {
+    PacketReader Reader;
+    while (const auto Packet = Reader.ReadBlocking(m_Socket)) {
         if ((Packet->Id == ServerboundStatusRequest) && Packet->Payload.empty()) {
             if (!SendStatusResponse()) { return; }
         } else if ((Packet->Id == ServerboundPingRequest) && (Packet->Payload.size() == sizeof(std::uint64_t))) {
@@ -340,17 +253,18 @@ bool Protocol::SendLoginSuccess(const std::string& a_Username, const std::array<
 }
 
 bool Protocol::HandleLogin() {
-    std::vector<std::uint8_t>    Buffer;
+    PacketReader                 Reader;
     std::array<std::uint8_t, 16> PlayerUUID{};
     std::string                  Username;
 
-    if (const auto Start = ReadPacket(Buffer); !Start || (Start->Id != ServerboundLoginStart) ||
-                                               !ParseLoginStart(Start->Payload, Username, PlayerUUID) || !SendLoginSuccess(Username, PlayerUUID)) {
+    if (const auto Start = Reader.ReadBlocking(m_Socket); !Start || (Start->Id != ServerboundLoginStart) ||
+                                                          !ParseLoginStart(Start->Payload, Username, PlayerUUID) ||
+                                                          !SendLoginSuccess(Username, PlayerUUID)) {
         return false;
     }
 
     // Login Success 后客户端会发送 Login Acknowledged。
-    if (const auto Ack = ReadPacket(Buffer); !Ack || (Ack->Id != ServerboundLoginAcknowledged) || !Ack->Payload.empty()) { return false; }
+    if (const auto Ack = Reader.ReadBlocking(m_Socket); !Ack || (Ack->Id != ServerboundLoginAcknowledged) || !Ack->Payload.empty()) { return false; }
 
     m_Session.Username   = std::move(Username);
     m_Session.PlayerUUID = PlayerUUID;
@@ -405,10 +319,10 @@ bool Protocol::HandleConfiguration() {
         return false;
     }
 
-    std::vector<std::uint8_t> Buffer;
-    bool                      ReceivedKnownPacksResponse = false;  // 是否收到客户端的已知资源包选择响应。
+    PacketReader Reader;
+    bool         ReceivedKnownPacksResponse = false;  // 是否收到客户端的已知资源包选择响应。
 
-    while (const auto Packet = ReadPacket(Buffer)) {
+    while (const auto Packet = Reader.ReadBlocking(m_Socket)) {
         if (Packet->Id == ServerboundConfigurationSettings) {
             if (!IsConfigurationSettings(Packet->Payload)) { return false; }
         } else if (Packet->Id == ServerboundConfigurationCustomPayload) {
@@ -434,7 +348,7 @@ bool Protocol::HandleConfiguration() {
     }
     if (!SendPacket(m_ConfigurationData->GetTagsPacket()) || !SendPacket(m_ConfigurationData->GetFinishConfigurationPacket())) { return false; }
 
-    const auto Ack = ReadPacket(Buffer);
+    const auto Ack = Reader.ReadBlocking(m_Socket);
     return Ack && (Ack->Id == ServerboundFinishConfiguration) && Ack->Payload.empty();
 }
 
@@ -487,6 +401,7 @@ bool Protocol::HandleTeleportConfirm(std::span<const std::uint8_t> a_Payload) {
     if (!ReadVarInt(a_Payload, Offset, TeleportId) || (Offset != a_Payload.size()) || (m_Session.PendingTeleportId != TeleportId)) { return false; }
 
     // 确认当前待处理的传送后，才开始接受移动更新。
+    // 确认后置空等待新的传送
     m_Session.PendingTeleportId.reset();
     return true;
 }
@@ -499,6 +414,8 @@ bool Protocol::HandleKeepAliveResponse(std::span<const std::uint8_t> a_Payload, 
     const auto Now = Clock::now();
     if (Now >= a_KeepAlive.Deadline) { return false; }
     if (KeepAliveId == *a_KeepAlive.PendingId) {
+        // 服务端发出心跳包时，会把包里的 ID 存到 PendingId。客户端收到后，会在回复里原样带回这个 ID。
+        // 确认心跳后置空ID表示本轮确认结束
         a_KeepAlive.PendingId.reset();
         a_KeepAlive.Deadline = Now + KeepAliveInterval;
     }
@@ -570,11 +487,45 @@ bool Protocol::DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std:
 }
 
 void Protocol::RunPlayLoop() {
-    KeepAliveState            KeepAlive{Clock::now() + KeepAliveInterval, std::nullopt};
-    std::vector<std::uint8_t> Buffer;
+    KeepAliveState KeepAlive{Clock::now() + KeepAliveInterval, std::nullopt};
+    PacketReader   Reader;
+    auto           PacketDeadline = Clock::time_point::max();
 
-    while (const auto Packet = ReadPacket(Buffer, &KeepAlive)) {
-        if (!DispatchPlayPacket(Packet->Id, Packet->Payload, KeepAlive)) { return; }
+    while (true) {
+        const auto Now = Clock::now();
+        if (!CheckPlayReadDeadlines(Now, PacketDeadline)) { return; }
+
+        // 每次推进收包前处理到期任务，发送完成后重新检查时间。
+
+        const auto TaskResult = RunDuePlayTask(Now, KeepAlive);
+        if (TaskResult == PlayTaskResult::Failed) { return; }
+        if (TaskResult == PlayTaskResult::Sent) { continue; }
+
+        switch (Reader.Read(m_Socket, MSG_DONTWAIT)) {
+            case PacketReader::Result::Progress:
+                // 同一包的长度前缀和包体共用从首字节起算的截止时间。
+                if (PacketDeadline == Clock::time_point::max() /*从未发送过*/) { PacketDeadline = Now + PlayPacketReadTimeout; }
+                continue;
+            case PacketReader::Result::Complete: {
+                if (!CheckPlayReadDeadlines(Clock::now(), PacketDeadline)) { return; }
+                const auto Packet = Reader.TakePacket();
+                if (Packet == std::nullopt || !DispatchPlayPacket(Packet->Id, Packet->Payload, KeepAlive)) { return; }
+                PacketDeadline = Clock::time_point::max();
+                continue;
+            }
+            case PacketReader::Result::Interrupted: continue;
+            case PacketReader::Result::Failed: return;
+            case PacketReader::Result::WouldBlock: break;
+        }
+
+        const auto WakeTime = NextPlayWakeTime(PacketDeadline, KeepAlive);
+        const auto WaitTime = std::chrono::ceil<std::chrono::milliseconds>(WakeTime - Clock::now());
+        if (WaitTime.count() <= 0) { continue; }
+
+        pollfd     SocketEvent{m_Socket, POLLIN, 0};
+        const auto PollResult = poll(&SocketEvent, 1, static_cast<int>(WaitTime.count()));
+        if ((PollResult < 0) && (errno != EINTR)) { return; }
+        if ((PollResult > 0) && ((SocketEvent.revents & (POLLERR | POLLNVAL)) != 0)) { return; }
     }
 }
 
@@ -586,10 +537,10 @@ void Protocol::Handle() {
         return;
     }
 
-    std::vector<std::uint8_t> Buffer;
+    PacketReader Reader;
 
     // 读取客户端发送的第一个数据包（握手数据包）
-    const auto Packet = ReadPacket(Buffer);
+    const auto Packet = Reader.ReadBlocking(m_Socket);
     if (Packet == std::nullopt || (Packet->Id != ServerboundHandshake)) { return; }
     const auto Handshake = ParseHandshake(Packet->Payload);
     if (Handshake == std::nullopt) { return; }

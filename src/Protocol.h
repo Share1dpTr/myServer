@@ -39,8 +39,8 @@ class Protocol {
     struct KeepAliveState {
         using Clock = std::chrono::steady_clock;
 
-        Clock::time_point            Deadline;  // 有待确认 ID 时，Deadline 是响应截止时间；否则是下次发送时间。
-        std::optional<std::uint64_t> PendingId;
+        Clock::time_point            Deadline;   // 有待确认 ID 时，Deadline 是响应截止时间；否则是下次发送时间
+        std::optional<std::uint64_t> PendingId;  // 有待确认 ID 时，Deadline 是响应截止时间；否则是下次发送时间
     };
 
     enum class PlayTaskResult {
@@ -59,28 +59,7 @@ class Protocol {
         HandshakeIntent Intent;
     };
 
-    struct PacketView {
-        std::uint32_t                 Id;
-        std::span<const std::uint8_t> Payload;
-    };
-
-    /**
-     * @brief 从套接字读取一个完整的 Minecraft 数据包，并拆出包 ID 和载荷。
-     * @param[in,out] a_Buffer 持有包 ID 和载荷的缓冲区，可供下次读取复用。
-     * @param[in] a_KeepAlive Play 阶段的心跳状态，读取期间也会检查其截止时间。
-     * @return 成功时返回包 ID 和载荷视图，读取或解码失败时返回 std::nullopt。
-     * @note 在复用、修改或销毁缓冲区前用完载荷视图。
-     */
-    std::optional<PacketView> ReadPacket(std::vector<std::uint8_t>& a_Buffer, KeepAliveState* a_KeepAlive = nullptr);
-    bool                      ReadPlayBytes(std::uint8_t*                          a_Data,
-                                            std::size_t                            a_Size,
-                                            std::chrono::steady_clock::time_point& a_PacketDeadline,
-                                            KeepAliveState&                        a_KeepAlive);
-    bool           CheckPlayReadDeadlines(std::chrono::steady_clock::time_point a_Now, std::chrono::steady_clock::time_point a_PacketDeadline) const;
-    PlayTaskResult RunDuePlayTask(std::chrono::steady_clock::time_point a_Now, KeepAliveState& a_KeepAlive);
-    std::chrono::steady_clock::time_point NextPlayWakeTime(std::chrono::steady_clock::time_point a_PacketDeadline,
-                                                           const KeepAliveState&                 a_KeepAlive) const;
-    bool                                  SendPacket(const std::vector<std::uint8_t>& a_Payload);
+    bool SendPacket(const std::vector<std::uint8_t>& a_Payload);
 
     /**
      * @brief 解析客户端发送的握手数据包。
@@ -104,18 +83,36 @@ class Protocol {
     bool IsConfigurationBrandPayload(std::span<const std::uint8_t> a_Payload);
 
     // 初始化最小世界，并保持 Play 阶段连接。
+
     void HandlePlay();
     bool SendPlayInitialization();
     bool UpdateChunkView(ChunkCoordinates a_Center);
     bool SendChunkBatch(std::chrono::steady_clock::time_point a_StartedAt);
+
     // Play 包处理函数返回 false 时结束连接。
+
     bool HandleTeleportConfirm(std::span<const std::uint8_t> a_Payload);
     bool HandleKeepAliveResponse(std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive);
     bool HandleChunkBatchReceived(std::span<const std::uint8_t> a_Payload);
     bool HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload);
     bool HandlePlayerAction(std::span<const std::uint8_t> a_Payload);
     bool DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive);
-    void RunPlayLoop();
+
+    bool CheckPlayReadDeadlines(std::chrono::steady_clock::time_point a_Now, std::chrono::steady_clock::time_point a_PacketDeadline) const;
+
+    /**
+     * @brief 最多处理一项到期的 Play 任务。优先处理心跳，再检查是否该发送区块批次。
+     * @param[in] a_Now 本轮循环获取的当前时间，用于判断任务是否到期。
+     * @param[in,out] a_KeepAlive 当前心跳状态。发送成功后记录待确认 ID 和回复截止时间。
+     * @retval `PlayTaskResult::Idle` 暂无到期任务，可以继续尝试收包。
+     * @retval `PlayTaskResult::Sent` 到期的发送任务已处理，调用方应重新获取时间并检查截止时间。
+     * @retval `PlayTaskResult::Failed` 心跳回复超时或发送失败，调用方应结束连接。
+     */
+    PlayTaskResult RunDuePlayTask(std::chrono::steady_clock::time_point a_Now, KeepAliveState& a_KeepAlive);
+
+    std::chrono::steady_clock::time_point NextPlayWakeTime(std::chrono::steady_clock::time_point a_PacketDeadline,
+                                                           const KeepAliveState&                 a_KeepAlive) const;
+    void                                  RunPlayLoop();
 
     int                                      m_Socket;
     std::string                              m_StatusResponse;

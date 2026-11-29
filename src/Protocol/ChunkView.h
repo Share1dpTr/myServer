@@ -34,6 +34,11 @@ class ChunkView {
     void AcknowledgeBatch(float a_DesiredChunksPerTick);
 
     [[nodiscard]] Clock::time_point AcknowledgmentDeadline() const;
+
+    /**
+     * @brief 查询下一批最早可以发送的时间。
+     * @return 队列为空或等待确认时返回 Clock::time_point::max()，首批可立即发送时返回 Clock::time_point::min()。
+     */
     [[nodiscard]] Clock::time_point NextBatchTime() const;
 
     /** @brief 返回可发送的队首区块。更新视区或登记批次后，该视图失效。 */

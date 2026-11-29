@@ -11,6 +11,7 @@ add_executable(myServer
 	src/Protocol/ChunkBatchScheduler.cpp
 	src/Protocol/ChunkDataSerializer.cpp
 	src/Protocol/ChunkView.cpp
+	src/Protocol/PacketReader.cpp
 	src/Protocol/PlayPacketEncoder.cpp
 	src/Protocol/PlayerActionDecoder.cpp
 	src/Protocol/PlayerMovementDecoder.cpp

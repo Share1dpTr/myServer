@@ -643,11 +643,11 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 connection.recv(1, socket.MSG_PEEK)
             connection.settimeout(3)
 
-            # A fractional rate still sends a batch while the next packet is incomplete.
-            movement = frame(b"\x20\x03")
-            connection.sendall(frame(b"\x0a" + struct.pack(">f", 0.05)) + movement[:-1])
+            # A fractional rate still sends a batch while the next length prefix is incomplete.
+            ignored_packet = frame(b"\x7f" + bytes(127))
+            connection.sendall(frame(b"\x0a" + struct.pack(">f", 0.05)) + ignored_packet[:1])
             first_new_chunk, = self._read_chunk_batch(connection, 1)
-            connection.sendall(movement[-1:])
+            connection.sendall(ignored_packet[1:])
             center = (center_x, 0)
             self.assertEqual(struct.unpack_from(">ii", first_new_chunk, 1), center)
             received = {center}

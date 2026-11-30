@@ -13,7 +13,7 @@ class ChunkBatchScheduler {
     using Clock = std::chrono::steady_clock;
 
     /**
-     * @brief 用当前视区中尚未发送的区块替换待发队列。
+     * @brief 用当前视区中尚未发送的区块替换待发队列 `m_PendingChunks`
      * @param[in] a_Chunks 待发送的区块坐标，按发送优先级从高到低排列。
      */
     void SetPendingChunks(std::vector<ChunkCoordinates> a_Chunks);
@@ -38,10 +38,10 @@ class ChunkBatchScheduler {
     Clock::time_point NextBatchTime() const;
 
     /**
-     * @brief 按发送预算选出待发队列开头可立即发送的区块。
+     * @brief 按发送预算从待发送区块队列 `m_PendingChunks`选出可立即发送的区块，当时间 `a_Now` 早于下一次可发送时间时返回空区块
      * @param[in] a_Now 当前单调时钟时间。
-     * @return 指向待发队列的只读视图。尚不可发送时返回空视图。
-     * @note 请在替换队列或调用 MarkBatchSent 前用完视图。
+     * @return 指向待发送区块的只读视图。
+     * @note 请在替换队列或调用 `MarkBatchSent` 前用完视图。
      */
     std::span<const ChunkCoordinates> DueBatch(Clock::time_point a_Now) const;
 

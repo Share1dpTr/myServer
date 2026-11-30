@@ -133,6 +133,7 @@ bool Protocol::CheckPlayReadDeadlines(Clock::time_point a_Now, Clock::time_point
     return true;
 }
 
+// 检测心跳并向客户端发送区块
 Protocol::PlayTaskResult Protocol::RunDuePlayTask(Clock::time_point a_Now, KeepAliveState& a_KeepAlive) {
     if (a_Now >= a_KeepAlive.Deadline) {
         if (a_KeepAlive.PendingId) { return PlayTaskResult::Failed; }
@@ -353,6 +354,11 @@ bool Protocol::HandleConfiguration() {
 }
 
 void Protocol::HandlePlay() {
+    m_BlockUpdates = std::make_unique<BlockUpdateSubscription>(*m_World);
+    if (m_BlockUpdates->WakeFd() < 0) {
+        std::cerr << "Could not create block update wake descriptor: " << std::strerror(errno) << '\n';
+        return;
+    }
     if (!SendPlayInitialization() || !UpdateChunkView(FlatWorld::SpawnChunk)) { return; }
     RunPlayLoop();
 }
@@ -373,7 +379,9 @@ bool Protocol::SendPlayInitialization() {
 bool Protocol::UpdateChunkView(ChunkCoordinates a_Center) {
     if (!SendPacket(Protocol774::BuildViewPositionPayload(a_Center.X, a_Center.Z))) { return false; }
 
-    for (const auto& Chunk : m_Session.View.MoveCenter(a_Center)) {
+    const auto UnloadedChunks = m_Session.View.MoveCenter(a_Center);
+    m_BlockUpdates->ForgetChunks(UnloadedChunks);
+    for (const auto& Chunk : UnloadedChunks) {
         if (!SendPacket(Protocol774::BuildUnloadChunkPayload(Chunk.X, Chunk.Z))) { return false; }
     }
     return true;
@@ -386,7 +394,7 @@ bool Protocol::SendChunkBatch(Clock::time_point a_StartedAt) {
     if (!SendPacket(Protocol774::BuildChunkBatchStartPayload())) { return false; }
 
     for (const auto& Coordinates : Chunks) {
-        const auto Chunk = m_World->GetChunkSnapshot(Coordinates);
+        const auto Chunk = m_World->GetChunkSnapshot(Coordinates, m_BlockUpdates.get());
         if (!SendPacket(Protocol774::SerializeChunk(Chunk))) { return false; }
     }
     if (!SendPacket(Protocol774::BuildChunkBatchFinishedPayload(static_cast<std::uint32_t>(Chunks.size())))) { return false; }
@@ -458,7 +466,7 @@ bool Protocol::HandlePlayerAction(std::span<const std::uint8_t> a_Payload) {
     if (m_Session.View.HasSentChunk(Chunk)) {
         std::optional<BlockType> State;
         if ((Action->Type == PlayerActionType::StartDestroyBlock) && !m_Session.PendingTeleportId &&
-            BlockInteraction::TryBreakBlockInCreative(*m_World, m_Session.Pose, Position)) {
+            BlockInteraction::TryBreakBlockInCreative(*m_World, m_Session.Pose, Position, m_BlockUpdates.get())) {
             State = BlockType::Air;
         } else {
             State = m_World->GetBlock(Position.X, Position.Y, Position.Z);
@@ -469,6 +477,22 @@ bool Protocol::HandlePlayerAction(std::span<const std::uint8_t> a_Payload) {
     }
 
     return SendPacket(Protocol774::BuildBlockChangedAckPayload(Action->Sequence));
+}
+
+bool Protocol::SendPendingBlockUpdates() {
+    std::vector<BlockUpdateSubscription::Update> Updates;  // 待发送的区块位置和方块坐标
+    if (!m_BlockUpdates->TakePending(Updates)) { return false; }
+
+    for (const auto& Update : Updates) {
+        if (!m_Session.View.HasSentChunk(Update.Chunk)) { continue; }
+
+        // 发送世界当前的值，避免延迟处理的通知覆盖后续操作已回复的状态。
+
+        const auto Position = Update.Position;  // 方块坐标
+        const auto State    = m_World->GetBlock(Position.X, Position.Y, Position.Z);
+        if (State && !SendPacket(Protocol774::BuildBlockUpdatePayload(Position, *State))) { return false; }
+    }
+    return true;
 }
 
 bool Protocol::DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive) {
@@ -492,23 +516,26 @@ void Protocol::RunPlayLoop() {
     auto           PacketDeadline = Clock::time_point::max();
 
     while (true) {
-        const auto Now = Clock::now();
-        if (!CheckPlayReadDeadlines(Now, PacketDeadline)) { return; }
+        if (!CheckPlayReadDeadlines(Clock::now(), PacketDeadline)) { return; }
 
-        // 每次推进收包前处理到期任务，发送完成后重新检查时间。
+        const auto TaskResult = RunDuePlayTask(Clock::now(), KeepAlive);
 
-        const auto TaskResult = RunDuePlayTask(Now, KeepAlive);
         if (TaskResult == PlayTaskResult::Failed) { return; }
         if (TaskResult == PlayTaskResult::Sent) { continue; }
+
+        if (!SendPendingBlockUpdates()) { return; }
+        if (!CheckPlayReadDeadlines(Clock::now(), PacketDeadline)) { return; }
 
         switch (Reader.Read(m_Socket, MSG_DONTWAIT)) {
             case PacketReader::Result::Progress:
                 // 同一包的长度前缀和包体共用从首字节起算的截止时间。
-                if (PacketDeadline == Clock::time_point::max() /*从未发送过*/) { PacketDeadline = Now + PlayPacketReadTimeout; }
+                if (PacketDeadline == Clock::time_point::max() /*从未发送过*/) { PacketDeadline = Clock::now() + PlayPacketReadTimeout; }
                 continue;
             case PacketReader::Result::Complete: {
                 if (!CheckPlayReadDeadlines(Clock::now(), PacketDeadline)) { return; }
+
                 const auto Packet = Reader.TakePacket();
+
                 if (Packet == std::nullopt || !DispatchPlayPacket(Packet->Id, Packet->Payload, KeepAlive)) { return; }
                 PacketDeadline = Clock::time_point::max();
                 continue;
@@ -522,10 +549,10 @@ void Protocol::RunPlayLoop() {
         const auto WaitTime = std::chrono::ceil<std::chrono::milliseconds>(WakeTime - Clock::now());
         if (WaitTime.count() <= 0) { continue; }
 
-        pollfd     SocketEvent{m_Socket, POLLIN, 0};
-        const auto PollResult = poll(&SocketEvent, 1, static_cast<int>(WaitTime.count()));
+        pollfd     Events[]{{m_Socket, POLLIN, 0}, {m_BlockUpdates->WakeFd(), POLLIN, 0}};
+        const auto PollResult = poll(Events, 2, static_cast<int>(WaitTime.count()));
         if ((PollResult < 0) && (errno != EINTR)) { return; }
-        if ((PollResult > 0) && ((SocketEvent.revents & (POLLERR | POLLNVAL)) != 0)) { return; }
+        if ((PollResult > 0) && (((Events[0].revents | Events[1].revents) & (POLLERR | POLLNVAL)) != 0)) { return; }
     }
 }
 

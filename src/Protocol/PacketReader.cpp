@@ -8,21 +8,25 @@ constexpr std::uint32_t MaxPacketSize = 1024 * 1024;
 }
 
 PacketReader::Result PacketReader::Read(int a_Socket, int a_Flags) {
-    if (m_ReadingBody) { return ReadBody(a_Socket, a_Flags); }
-    return ReadLengthPrefix(a_Socket, a_Flags);
-}
+    // 长度前缀逐字节读取，包体读取量限制在当前包的剩余长度内。
 
-PacketReader::Result PacketReader::ReadLengthPrefix(int a_Socket, int a_Flags) {
-    // 每次读取一个字节，再检查 VarInt 的最高位是否为 1。
-    const auto NextByte = std::span(m_Prefix).subspan(m_BytesRead, 1);
-    const auto Status   = ReceiveInto(a_Socket, a_Flags, NextByte);
-    if (Status != Result::Progress) { return Status; }
+    // 待取的长度前缀或者包体
+    auto Target = m_ReadingBody ? std::span(m_Body).subspan(m_BytesRead) : std::span(m_Prefix).subspan(m_BytesRead, 1);
 
-    const bool HasMoreBytes = (NextByte.front() & 0x80) != 0;  // 每个字节的最高位 = 1 表示还有下一个字节
-    if (HasMoreBytes) {
-        if (m_BytesRead == m_Prefix.size()) { return Result::Failed; }
-        return Result::Progress;
+    if (Target.empty()) { return Result::Complete; }
+
+    const auto BytesRead = recv(a_Socket, Target.data(), Target.size(), a_Flags);
+    if (BytesRead == 0) { return Result::Failed; }
+    if (BytesRead < 0) {
+        if (errno == EINTR) { return Result::Interrupted; }
+        if ((errno == EAGAIN) || (errno == EWOULDBLOCK)) { return Result::WouldBlock; }
+        return Result::Failed;
     }
+
+    m_BytesRead += static_cast<std::size_t>(BytesRead);
+    if (m_ReadingBody) { return (m_BytesRead == m_Body.size()) ? Result::Complete : Result::Progress; }
+
+    if ((m_Prefix[m_BytesRead - 1] & 0x80) != 0) { return (m_BytesRead < m_Prefix.size()) ? Result::Progress : Result::Failed; }
 
     std::size_t   Offset = 0;
     std::uint32_t Length = 0;
@@ -33,29 +37,6 @@ PacketReader::Result PacketReader::ReadLengthPrefix(int a_Socket, int a_Flags) {
     m_Body.resize(Length);
     m_BytesRead   = 0;
     m_ReadingBody = true;
-    return Result::Progress;
-}
-
-PacketReader::Result PacketReader::ReadBody(int a_Socket, int a_Flags) {
-    // 从上次的偏移量继续，最多读取当前包体剩余的字节。
-    const auto RemainingBody = std::span(m_Body).subspan(m_BytesRead);
-    if (RemainingBody.empty()) { return Result::Complete; }
-
-    const auto Status = ReceiveInto(a_Socket, a_Flags, RemainingBody);
-    if (Status != Result::Progress) { return Status; }
-    return (m_BytesRead == m_Body.size()) ? Result::Complete : Result::Progress;
-}
-
-PacketReader::Result PacketReader::ReceiveInto(int a_Socket, int a_Flags, std::span<std::uint8_t> a_Target) {
-    const auto BytesRead = recv(a_Socket, a_Target.data(), a_Target.size(), a_Flags);
-    if (BytesRead == 0) { return Result::Failed; }
-    if (BytesRead < 0) {
-        if (errno == EINTR) { return Result::Interrupted; }
-        if ((errno == EAGAIN) || (errno == EWOULDBLOCK)) { return Result::WouldBlock; }
-        return Result::Failed;
-    }
-
-    m_BytesRead += static_cast<std::size_t>(BytesRead);
     return Result::Progress;
 }
 

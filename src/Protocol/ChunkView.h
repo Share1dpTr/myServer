@@ -20,9 +20,8 @@ class ChunkView {
     [[nodiscard]] bool                            HasSentChunk(ChunkCoordinates a_Chunk) const;
 
     /**
-     * @brief 更新视区，保留仍在范围内的已发区块，并从新中心向外逐圈重建待发队列。
-     * @pre 中心在两个轴上加减 ViewDistance 后仍在区块坐标的表示范围内。
-     * @return 离开视区且需要通知客户端卸载的区块，按原发送顺序排列。
+     * @brief 更新视区，保留仍在范围内的已发区块，并从新中心向外逐圈重建待发队列 `m_Batches.m_PendingChunks`
+     * @return 离开视区后，按原发送顺序排列的待卸载区块
      */
     [[nodiscard]] std::vector<ChunkCoordinates> MoveCenter(ChunkCoordinates a_Center);
 
@@ -41,7 +40,12 @@ class ChunkView {
      */
     [[nodiscard]] Clock::time_point NextBatchTime() const;
 
-    /** @brief 返回可发送的队首区块。更新视区或登记批次后，该视图失效。 */
+    /**
+     * @brief 按发送预算从待发送区块队列 `m_Batches.m_PendingChunks` 选出可立即发送的区块，当时间 `a_Now` 早于下一次可发送时间时返回空区块
+     * @param[in] a_Now 当前单调时钟时间。
+     * @return 指向待发送区块的只读视图。
+     * @note 请在替换队列或调用 `MarkBatchSent` 前用完视图。
+     */
     [[nodiscard]] std::span<const ChunkCoordinates> DueBatch(Clock::time_point a_Now) const;
 
     /**

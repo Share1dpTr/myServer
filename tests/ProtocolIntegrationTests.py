@@ -701,19 +701,46 @@ class ProtocolIntegrationTests(unittest.TestCase):
             word, = struct.unpack_from(">Q", chunk_data, offset + 255 * 8)
             return count, palette[(word >> 60) & 0xF], palette[(word >> 56) & 0xF]
 
-        with self._connect() as player, self._connect() as observer:
+        def expect_no_update(connection):
+            connection.settimeout(0.15)
+            try:
+                with self.assertRaises(socket.timeout):
+                    connection.recv(1, socket.MSG_PEEK)
+            finally:
+                connection.settimeout(3)
+
+        with self._connect() as player, self._connect() as observer, self._connect() as late_observer:
             original, block = load_test_chunk(player, lambda: check_action(player, (0, 63, 0), 0, 1, 8))
             self.assertEqual(surface_blocks(original), (768, 8, 8))
+            observer_original, _ = load_test_chunk(observer)
+            self.assertEqual(surface_blocks(observer_original), (768, 8, 8))
 
             target = (block, 63, block)
             check_action(player, (block - 15, 63, block), 0, 2, 8)  # In view but out of reach.
             check_action(player, (block, 320, block), 0, 3, None)  # Outside world height.
             check_action(player, (0, 63, 0), 0, 4, None)  # Unloaded chunk.
             check_action(player, target, 2, 5, 8)  # Only starting a break removes the block.
-            check_action(player, target, 0, 130, 0)
+            expect_no_update(observer)
 
-            updated, _ = load_test_chunk(observer)
+            check_action(player, target, 0, 130, 0)
+            self.assertEqual(read_packet(observer), b"\x08" + pack_block_position(*target) + b"\x00")
+            expect_no_update(observer)  # The observer receives no action acknowledgment.
+
+            check_action(player, target, 0, 131, 0)  # An already empty block does not trigger a broadcast.
+            expect_no_update(observer)
+
+            updated, _ = load_test_chunk(late_observer)
             self.assertEqual(surface_blocks(updated), (767, 0, 8))
+
+            observer.sendall(frame(b"\x1d" + struct.pack(">dddB", 0.5, 64.0, 0.5, 1)))
+            self.assertEqual(read_packet(observer), b"\x5c\x00\x00")
+            for _ in range(9):
+                self.assertEqual(read_packet(observer)[0], 0x25)
+
+            neighbor = (block - 1, 63, block)
+            check_action(player, neighbor, 0, 132, 0)
+            self.assertEqual(read_packet(late_observer), b"\x08" + pack_block_position(*neighbor) + b"\x00")
+            expect_no_update(observer)  # The observer unloaded this chunk before the mutation.
 
     def test_missing_chunk_batch_acknowledgment_times_out_despite_keep_alive_reply(self):
         with self._connect() as connection:

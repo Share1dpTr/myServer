@@ -21,6 +21,7 @@ bool CanReachBlock(const PlayerPose& a_Pose, BlockPosition a_Block) {
 
 }  // namespace
 
-bool BlockInteraction::TryBreakBlockInCreative(World& a_World, const PlayerPose& a_Pose, BlockPosition a_Position) {
-    return CanReachBlock(a_Pose, a_Position) && a_World.SetBlock(a_Position.X, a_Position.Y, a_Position.Z, BlockType::Air);
+bool BlockInteraction::TryBreakBlockInCreative(World& a_World, const PlayerPose& a_Pose, BlockPosition a_Position,
+                                              const BlockUpdateSubscription* a_Source) {
+    return CanReachBlock(a_Pose, a_Position) && a_World.SetBlock(a_Position.X, a_Position.Y, a_Position.Z, BlockType::Air, a_Source);
 }

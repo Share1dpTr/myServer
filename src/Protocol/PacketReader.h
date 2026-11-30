@@ -7,7 +7,7 @@
 #include <vector>
 
 /**
- * [ 包长度 VarInt (5B) ][ 包 ID VarInt ][ 载荷 Payload ]
+ * [ 包长度 VarInt ][ 包 ID VarInt ][ 载荷 Payload ]
  *
  */
 class PacketReader {
@@ -35,10 +35,6 @@ class PacketReader {
     std::optional<PacketView> ReadBlocking(int a_Socket);
 
    private:
-    Result ReadLengthPrefix(int a_Socket, int a_Flags);
-    Result ReadBody(int a_Socket, int a_Flags);
-    Result ReceiveInto(int a_Socket, int a_Flags, std::span<std::uint8_t> a_Target);
-
     std::array<std::uint8_t, PacketDecoding::MaxVarIntBytes> m_Prefix{};             // 保存逐字节接收的 VarInt 长度前缀。
     std::vector<std::uint8_t>                                m_Body;                 // 按解码出的长度存放包 ID 和载荷，缓冲区可供后续收包复用。
     std::size_t                                              m_BytesRead   = 0;      // 当前前缀或包体已读取的字节数，切换到包体时归零。

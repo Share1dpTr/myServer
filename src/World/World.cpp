@@ -34,24 +34,45 @@ std::optional<BlockType> World::GetBlock(std::int32_t a_X, std::int32_t a_Y, std
     return GetOrGenerateChunk({X.Chunk, Z.Chunk}).GetBlock(X.Local, a_Y, Z.Local);
 }
 
-bool World::SetBlock(std::int32_t a_X, std::int32_t a_Y, std::int32_t a_Z, BlockType a_Block, const BlockUpdateSubscription* a_Source) {
-    if (!ChunkData::IsValidY(a_Y)) { return false; }
+bool World::SetBlock(BlockPosition a_Target, BlockType a_Block, const BlockUpdateSubscription* a_Source) {
+    return SetBlockImpl(a_Target, a_Block, a_Source, std::nullopt);
+}
 
-    const auto X = SplitBlockCoordinate(a_X);
-    const auto Z = SplitBlockCoordinate(a_Z);
+bool World::TryPlaceBlock(BlockPosition a_Clicked, BlockPosition a_Target, BlockType a_Block, const BlockUpdateSubscription* a_Source) {
+    return (a_Block != BlockType::Air) && SetBlockImpl(a_Target, a_Block, a_Source, a_Clicked);
+}
+
+bool World::SetBlockImpl(BlockPosition                  a_Position,
+                         BlockType                      a_Block,
+                         const BlockUpdateSubscription* a_Source,
+                         std::optional<BlockPosition>   a_Support) {
+    if (!ChunkData::IsValidY(a_Position.Y)) { return false; }
+
+    const auto X = SplitBlockCoordinate(a_Position.X);
+    const auto Z = SplitBlockCoordinate(a_Position.Z);
 
     const ChunkCoordinates Coordinates{X.Chunk, Z.Chunk};
     const std::lock_guard  Lock(m_Mutex);
-    auto&                  Chunk = GetOrGenerateChunk(Coordinates);
+    auto&                  Chunk   = GetOrGenerateChunk(Coordinates);
+    const auto             Current = Chunk.GetBlock(X.Local, a_Position.Y, Z.Local);
 
-    if (Chunk.GetBlock(X.Local, a_Y, Z.Local) == a_Block) { return true; }
-    Chunk.SetBlock(X.Local, a_Y, Z.Local, a_Block);
+    if (a_Support != std::nullopt) {
+        if ((Current != BlockType::Air) || !ChunkData::IsValidY(a_Support->Y)) { return false; }
+
+        const auto  SupportX = SplitBlockCoordinate(a_Support->X);
+        const auto  SupportZ = SplitBlockCoordinate(a_Support->Z);
+        const auto& Support  = GetOrGenerateChunk({SupportX.Chunk, SupportZ.Chunk});
+
+        if (Support.GetBlock(SupportX.Local, a_Support->Y, SupportZ.Local) == BlockType::Air) { return false; }
+    }
+    if (Current == a_Block) { return true; }
+    Chunk.SetBlock(X.Local, a_Position.Y, Z.Local, a_Block);
 
     // 通知所有这个区块的订阅者方块已经修改
     const auto Subscribers = m_BlockUpdateSubscribers.find(Coordinates);
     if (Subscribers == m_BlockUpdateSubscribers.end()) { return true; }
     for (auto* Subscriber : Subscribers->second) {
-        if (Subscriber != a_Source) { Subscriber->Enqueue({{a_X, a_Y, a_Z}, Coordinates}); }
+        if (Subscriber != a_Source) { Subscriber->Enqueue({a_Position, Coordinates}); }
     }
     return true;
 }

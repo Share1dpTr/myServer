@@ -7,6 +7,7 @@
 #include "ConfigurationData.h"
 #include "Game/BlockInteraction.h"
 #include "Protocol/ChunkDataSerializer.h"
+#include "Protocol/CreativeInventoryDecoder.h"
 #include "Protocol/PacketDecoding.h"
 #include "Protocol/PacketEncoding.h"
 #include "Protocol/PacketReader.h"
@@ -460,23 +461,56 @@ bool Protocol::HandlePlayerAction(std::span<const std::uint8_t> a_Payload) {
     if (Action == std::nullopt) { return false; }
     if (Action->Type > PlayerActionType::StopDestroyBlock) { return true; }  //! 暂时不处理破坏方块以外的工作
 
-    const auto             Position = Action->Position;
-    const ChunkCoordinates Chunk{SplitBlockCoordinate(Position.X).Chunk, SplitBlockCoordinate(Position.Z).Chunk};
-
-    if (m_Session.View.HasSentChunk(Chunk)) {
-        std::optional<BlockType> State;
-        if ((Action->Type == PlayerActionType::StartDestroyBlock) && !m_Session.PendingTeleportId &&
-            BlockInteraction::TryBreakBlockInCreative(*m_World, m_Session.Pose, Position, m_BlockUpdates.get())) {
-            State = BlockType::Air;
-        } else {
-            State = m_World->GetBlock(Position.X, Position.Y, Position.Z);
-        }
-
-        // 先交付服务端状态，再确认操作序号，让客户端正确结束方块预测。
-        if (State && !SendPacket(Protocol774::BuildBlockUpdatePayload(Position, *State))) { return false; }
+    const auto Position = Action->Position;
+    if ((Action->Type == PlayerActionType::StartDestroyBlock) && !m_Session.PendingTeleportId && HasSentBlockChunk(Position)) {
+        (void)BlockInteraction::TryBreakBlockInCreative(*m_World, m_Session.Pose, Position, m_BlockUpdates.get());
     }
 
-    return SendPacket(Protocol774::BuildBlockChangedAckPayload(Action->Sequence));
+    return SendCurrentBlockState(Position) && SendPacket(Protocol774::BuildBlockChangedAckPayload(Action->Sequence));
+}
+
+bool Protocol::HandleSetCarriedItem(std::span<const std::uint8_t> a_Payload) {
+    const auto Slot = Protocol774::DecodeCarriedSlot(a_Payload);
+    if (Slot == std::nullopt) { return false; }
+    m_Session.Hotbar.SelectedSlot = *Slot;
+    return true;
+}
+
+bool Protocol::HandleSetCreativeSlot(std::span<const std::uint8_t> a_Payload) {
+    const auto Update = Protocol774::DecodeCreativeSlot(a_Payload);
+    if (Update == std::nullopt) { return false; }
+    if (Update->HotbarIndex) { m_Session.Hotbar.Items[*Update->HotbarIndex] = Update->Item; }
+    return true;
+}
+
+bool Protocol::HandleUseItemOn(std::span<const std::uint8_t> a_Payload) {
+    const auto Action = Protocol774::DecodeUseItemOn(a_Payload);
+    if (Action == std::nullopt) { return false; }
+
+    const auto Clicked = Action->ClickedBlock;
+    const auto Target  = BlockInteraction::PlacementTarget(Clicked, Action->Face);
+
+    //! 这次仅处理左手放置方块的情况，右手放置方块和世界边界碰撞的情况暂时不处理
+    if (!m_Session.PendingTeleportId && !Action->OffHand && !Action->WorldBorderHit && HasSentBlockChunk(Clicked) && HasSentBlockChunk(Target)) {
+        const auto& Hotbar = m_Session.Hotbar;
+        (void)BlockInteraction::TryPlaceBlockInCreative(*m_World, m_Session.Pose, Clicked, Target, Hotbar.Items[Hotbar.SelectedSlot],
+                                                        m_BlockUpdates.get());
+    }
+
+    // 先发送点击位置和落点的权威状态，再确认序号，让客户端结束方块预测。
+    return SendCurrentBlockState(Clicked) && SendCurrentBlockState(Target) && SendPacket(Protocol774::BuildBlockChangedAckPayload(Action->Sequence));
+}
+
+bool Protocol::HasSentBlockChunk(BlockPosition a_Position) const {
+    return m_Session.View.HasSentChunk({SplitBlockCoordinate(a_Position.X).Chunk, SplitBlockCoordinate(a_Position.Z).Chunk});
+}
+
+bool Protocol::SendCurrentBlockState(BlockPosition a_Position) {
+    // 如果目标方块所在的区块还没有发送给客户端，就跳过它的方块状态同步，并把这次操作视为成功。
+    if (!HasSentBlockChunk(a_Position)) { return true; }
+
+    const auto State = m_World->GetBlock(a_Position.X, a_Position.Y, a_Position.Z);
+    return State == std::nullopt || SendPacket(Protocol774::BuildBlockUpdatePayload(a_Position, *State));
 }
 
 bool Protocol::SendPendingBlockUpdates() {
@@ -505,6 +539,9 @@ bool Protocol::DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std:
         case Protocol774::ServerboundMovePlayerLook:
         case Protocol774::ServerboundMovePlayerStatusOnly: return HandlePlayerMovement(a_PacketId, a_Payload);
         case Protocol774::ServerboundPlayerAction: return HandlePlayerAction(a_Payload);
+        case Protocol774::ServerboundSetCarriedItem: return HandleSetCarriedItem(a_Payload);
+        case Protocol774::ServerboundSetCreativeSlot: return HandleSetCreativeSlot(a_Payload);
+        case Protocol774::ServerboundUseItemOn: return HandleUseItemOn(a_Payload);
         case ServerboundPlayerLoaded: return a_Payload.empty();
         default: return true;
     }

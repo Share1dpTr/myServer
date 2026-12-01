@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ClientSession.h"
+#include "World/BlockPosition.h"
 
 #include <array>
 #include <chrono>
@@ -116,6 +117,8 @@ class Protocol {
      *
      */
     bool SendPendingBlockUpdates();
+    bool HasSentBlockChunk(BlockPosition a_Position) const;
+    bool SendCurrentBlockState(BlockPosition a_Position);
 
     // Play 包处理函数返回 false 时结束连接。
 
@@ -124,6 +127,48 @@ class Protocol {
     bool HandleChunkBatchReceived(std::span<const std::uint8_t> a_Payload);  // 向客户端发送区块完成后，处理向服务端回送的期望发送速率
     bool HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload);  // 更新玩家位置`m_Session.Pose`
     bool HandlePlayerAction(std::span<const std::uint8_t> a_Payload);
+
+    /**
+     * @brief 处理客户端切换快捷栏选中槽位的请求。
+     *
+     * 解码并校验槽位编号，成功后更新 `m_Session.Hotbar.SelectedSlot`。
+     * 槽位必须位于 `[0, CreativeHotbar::SlotCount)` 范围内。
+     *
+     * @param a_Payload 数据包 ID 之后的载荷。
+     * @return 槽位有效并成功更新时返回 true；载荷格式错误或槽位越界时
+     *         返回 false，调用方应结束当前连接。
+     */
+    bool HandleSetCarriedItem(std::span<const std::uint8_t> a_Payload);
+
+    /**
+     * @brief 处理创造模式客户端对物品槽位的设置。
+     *
+     * 数据包包含窗口槽位编号和物品数据。当前仅接受可以直接识别的空物品
+     * 或普通泥土；其他物品会映射为 `HotbarItem::Empty`。只有编号对应快捷栏
+     * 的槽位才会更新 `m_Session.Hotbar.Items`，其他有效槽位会被解析后忽略。
+     *
+     * @param a_Payload 数据包 ID 之后的载荷。
+     * @return 载荷结构有效时返回 true；槽位或物品数据无法完整解析时返回
+     *         false，调用方应结束当前连接。
+     */
+    bool HandleSetCreativeSlot(std::span<const std::uint8_t> a_Payload);
+
+    /**
+     * @brief 处理客户端对指定方块表面使用物品的请求，包括创造模式放置。
+     *
+     * 根据被点击方块和表面方向计算放置目标，并在没有待确认传送、使用主手、
+     * 未命中世界边界且相关区块已经发送给客户端时，尝试用当前快捷栏物品
+     * 放置方块。距离、目标为空、支撑方块和玩家碰撞箱等条件由
+     * `BlockInteraction::TryPlaceBlockInCreative` 检查。
+     *
+     * 无论放置是否成功，都会先向客户端发送被点击方块和目标方块的当前
+     * 服务端状态，再确认操作序号，以便客户端结束方块预测。
+     *
+     * @param a_Payload 数据包 ID 之后的载荷。
+     * @return 所有响应数据包发送成功时返回 true；载荷无效或发送失败时
+     *         返回 false，调用方应结束当前连接。
+     */
+    bool HandleUseItemOn(std::span<const std::uint8_t> a_Payload);
     bool DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive);
 
     bool CheckPlayReadDeadlines(std::chrono::steady_clock::time_point a_Now, std::chrono::steady_clock::time_point a_PacketDeadline) const;

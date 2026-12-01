@@ -8,3 +8,12 @@ struct BlockPosition {
     std::int32_t Y;
     std::int32_t Z;
 };
+
+enum class BlockFace : std::uint8_t {
+    Down,
+    Up,
+    North,
+    South,
+    West,
+    East,
+};

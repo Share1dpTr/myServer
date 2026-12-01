@@ -19,9 +19,41 @@ bool CanReachBlock(const PlayerPose& a_Pose, BlockPosition a_Block) {
     return (Dx * Dx + Dy * Dy + Dz * Dz) <= CreativeReach * CreativeReach;
 }
 
+// 判断是否会与玩家碰撞
+bool IntersectsPlayer(const PlayerPose& a_Pose, BlockPosition a_Block) {
+    constexpr double HalfWidth = 0.3;
+    constexpr double Height    = 1.8;
+    return (a_Pose.X + HalfWidth > a_Block.X) && (a_Pose.X - HalfWidth < a_Block.X + 1.0) && (a_Pose.Y + Height > a_Block.Y) &&
+           (a_Pose.Y < a_Block.Y + 1.0) && (a_Pose.Z + HalfWidth > a_Block.Z) && (a_Pose.Z - HalfWidth < a_Block.Z + 1.0);
+}
+
 }  // namespace
 
-bool BlockInteraction::TryBreakBlockInCreative(World& a_World, const PlayerPose& a_Pose, BlockPosition a_Position,
-                                              const BlockUpdateSubscription* a_Source) {
-    return CanReachBlock(a_Pose, a_Position) && a_World.SetBlock(a_Position.X, a_Position.Y, a_Position.Z, BlockType::Air, a_Source);
+BlockPosition BlockInteraction::PlacementTarget(BlockPosition a_Clicked, BlockFace a_Face) {
+    switch (a_Face) {
+        case BlockFace::Down: --a_Clicked.Y; break;
+        case BlockFace::Up: ++a_Clicked.Y; break;
+        case BlockFace::North: --a_Clicked.Z; break;
+        case BlockFace::South: ++a_Clicked.Z; break;
+        case BlockFace::West: --a_Clicked.X; break;
+        case BlockFace::East: ++a_Clicked.X; break;
+    }
+    return a_Clicked;
+}
+
+bool BlockInteraction::TryBreakBlockInCreative(World&                         a_World,
+                                               const PlayerPose&              a_Pose,
+                                               BlockPosition                  a_Position,
+                                               const BlockUpdateSubscription* a_Source) {
+    return CanReachBlock(a_Pose, a_Position) && a_World.SetBlock(a_Position, BlockType::Air, a_Source);
+}
+
+bool BlockInteraction::TryPlaceBlockInCreative(World&                         a_World,
+                                               const PlayerPose&              a_Pose,
+                                               BlockPosition                  a_Clicked,
+                                               BlockPosition                  a_Target,
+                                               HotbarItem                     a_Item,
+                                               const BlockUpdateSubscription* a_Source) {
+    return (a_Item == HotbarItem::Dirt) && CanReachBlock(a_Pose, a_Clicked) && !IntersectsPlayer(a_Pose, a_Target) &&
+           a_World.TryPlaceBlock(a_Clicked, a_Target, BlockType::Dirt, a_Source);
 }

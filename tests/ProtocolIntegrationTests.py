@@ -742,6 +742,68 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self.assertEqual(read_packet(late_observer), b"\x08" + pack_block_position(*neighbor) + b"\x00")
             expect_no_update(observer)  # The observer unloaded this chunk before the mutation.
 
+    def test_creative_place_uses_selected_hotbar_slot_and_updates_shared_world(self):
+        def load_test_chunks(connection):
+            self._enter_play(connection)
+            for _ in PLAY_INITIALIZATION_PACKET_IDS:
+                read_packet(connection)
+            first_batch = self._read_chunk_batch(connection)
+            connection.sendall(frame(b"\x00\x01"))  # Teleport Confirm.
+            connection.sendall(frame(b"\x1d" + struct.pack(">dddB", 3279.5, 64.0, 5.5, 1)))
+            self.assertEqual(read_packet(connection), b"\x5c" + encode_varint(204) + b"\x00")
+            for _ in first_batch:
+                self.assertEqual(read_packet(connection)[0], 0x25)
+            self._acknowledge_chunk_batch(connection, 9.0)
+            chunks = {struct.unpack_from(">ii", packet, 1) for packet in self._read_chunk_batch(connection, 9)}
+            self.assertIn((204, 0), chunks)
+            self.assertIn((205, 0), chunks)
+
+        def block_update(position, state):
+            return b"\x08" + pack_block_position(*position) + encode_varint(state)
+
+        def use_item(connection, clicked, face, target, state, sequence, hand=0, clicked_state=8):
+            payload = (
+                b"\x3f" + encode_varint(hand) + pack_block_position(*clicked) + encode_varint(face)
+                + struct.pack(">fffBB", 0.5, 0.5, 0.5, 0, 0) + encode_varint(sequence)
+            )
+            connection.sendall(frame(payload))
+            self.assertEqual(read_packet(connection), block_update(clicked, clicked_state))
+            self.assertEqual(read_packet(connection), block_update(target, state))
+            self.assertEqual(read_packet(connection), b"\x04" + encode_varint(sequence))
+
+        with self._connect() as player, self._connect() as observer:
+            load_test_chunks(player)
+            load_test_chunks(observer)
+
+            clicked, target = (3279, 63, 7), (3279, 64, 7)
+            dirt = b"\x01\x1c\x00\x00"  # One dirt item is enough for repeated creative placement.
+            player.sendall(frame(b"\x37" + struct.pack(">h", 38) + dirt))  # Hotbar index 2.
+            use_item(player, clicked, 1, target, 0, 1)
+            player.sendall(frame(b"\x34\x00\x02"))
+            use_item(player, clicked, 1, target, 0, 2, hand=1)
+            use_item(player, (3279, 63, 5), 1, (3279, 64, 5), 0, 3)  # Player collision.
+            use_item(player, (3279, 63, 15), 1, (3279, 64, 15), 0, 4)  # Out of reach.
+            use_item(player, clicked, 1, target, 10, 5)
+            self.assertEqual(read_packet(observer), block_update(target, 10))
+
+            use_item(player, clicked, 5, (3280, 63, 7), 8, 6)  # Adjacent grass cannot be replaced.
+            cross_chunk = (3280, 64, 7)
+            use_item(player, target, 5, cross_chunk, 10, 7, clicked_state=10)
+            self.assertEqual(read_packet(observer), block_update(cross_chunk, 10))
+
+            next_clicked, next_target = (3279, 63, 8), (3279, 64, 8)
+            # Another item with a length-prefixed component replaces the tracked dirt.
+            player.sendall(frame(b"\x37" + struct.pack(">h", 38) + b"\x01\x01\x01\x00\x01\x01\x40"))
+            use_item(player, next_clicked, 1, next_target, 0, 8)
+            player.sendall(frame(b"\x37" + struct.pack(">h", 38) + dirt))
+            player.sendall(frame(b"\x37" + struct.pack(">h", 38) + b"\x00"))
+            use_item(player, next_clicked, 1, next_target, 0, 9)
+            use_item(observer, next_clicked, 1, next_target, 0, 1)  # Independent hotbar state.
+
+            observer.settimeout(0.15)
+            with self.assertRaises(socket.timeout):
+                observer.recv(1, socket.MSG_PEEK)
+
     def test_missing_chunk_batch_acknowledgment_times_out_despite_keep_alive_reply(self):
         with self._connect() as connection:
             self._enter_play(connection)

@@ -50,8 +50,8 @@ struct ChunkCoordinatesHash {
 
 /** @brief 世界方块坐标在单个水平轴上的区块位置。 */
 struct ChunkAxisPosition {
-    std::int32_t Chunk;  ///< 所在区块的坐标，以区块为单位。
-    std::int32_t Local;  ///< 区块内的方块下标，范围为 [0, ChunkCoordinates::Width)。
+    std::int32_t Chunk;  // 所在区块的坐标，以区块为单位。
+    std::int32_t Local;  // 区块内的方块下标，范围为 [0, ChunkCoordinates::Width)。
 };
 
 /**

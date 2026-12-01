@@ -7,6 +7,7 @@ add_executable(myServer
 	src/main.cpp
 	src/ConfigurationData.cpp
 	src/Game/BlockInteraction.cpp
+	src/Game/PlayerRegistry.cpp
 	src/Protocol.cpp
 	src/Protocol/ChunkBatchScheduler.cpp
 	src/Protocol/ChunkDataSerializer.cpp
@@ -15,6 +16,7 @@ add_executable(myServer
 	src/Protocol/PacketReader.cpp
 	src/Protocol/PlayPacketEncoder.cpp
 	src/Protocol/PlayerActionDecoder.cpp
+	src/Protocol/PlayerEntityEncoder.cpp
 	src/Protocol/PlayerMovementDecoder.cpp
 	src/Server.cpp
 	src/World/ChunkData.cpp

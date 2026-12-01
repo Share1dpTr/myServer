@@ -118,13 +118,32 @@ class BlockUpdateSubscription {
      */
     void ForgetChunks(std::span<const ChunkCoordinates> a_Chunks);
 
-    // 取出待发位置并清除唤醒信号。队列溢出或唤醒描述符失败时返回 false。
+    /**
+     * @brief 取出当前待发送的方块位置事件，并清除 eventfd 唤醒状态。
+     *
+     * 函数会先清空 `a_Updates`。若原子标志 `m_HasPending` 为 false，表示没有
+     * 新事件，直接返回成功且不会访问待发队列或 eventfd。否则在
+     * `m_World.m_Mutex` 保护下检查队列溢出、消费 eventfd 中的唤醒计数，并
+     * 通过交换把 `m_Pending` 中的全部事件移动到 `a_Updates`。
+     *
+     * 事件只包含方块坐标和所在区块，不包含方块类型；调用方应根据坐标读取
+     * 世界当前状态后再发送给客户端，以避免延迟事件覆盖更新的状态。
+     *
+     * @param[out] a_Updates 用于接收本批待发送事件；返回前总会被清空或覆盖。
+     * @return 成功取得事件或没有待处理事件时返回 true；待发队列曾溢出，
+     *         或读取 eventfd 失败时返回 false，调用方应结束当前连接。
+     * @note 读取与交换完成后会将 `m_HasPending` 重置为 false，使后续
+     *       `Enqueue` 能够再次写入 eventfd 唤醒连接线程。
+     */
     [[nodiscard]] bool TakePending(std::vector<Update>& a_Updates);
 
    private:
     friend class World;
 
-    /** @brief  通知该订阅者更新待发送缓冲`m_Pending` */
+    /**
+     * @brief  通知该订阅者更新待发送缓冲`m_Pending`
+     * @note 内部无锁，需要在 `m_World.m_Mutex` 保护下调用
+     */
     void Enqueue(Update a_Update);
 
     World&                                                     m_World;

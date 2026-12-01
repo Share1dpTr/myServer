@@ -15,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 class ConfigurationData;
@@ -28,7 +29,8 @@ class Protocol {
     Protocol(int                                      a_Socket,
              std::string                              a_StatusResponse,
              std::shared_ptr<const ConfigurationData> a_ConfigurationData,
-             std::shared_ptr<World>                   a_World);
+             std::shared_ptr<World>                   a_World,
+             std::shared_ptr<PlayerRegistry>          a_Players);
     ~Protocol();
 
     Protocol(const Protocol&)            = delete;
@@ -89,16 +91,32 @@ class Protocol {
     void HandlePlay();
     bool SendPlayInitialization();
 
-    /** @brief 更新可见区块，从区块调度器 `m_Session.View.m_Batches` 构建待发送队列 `.m_PendingChunks`。
+    /**
+     * @brief 将客户端的区块视区移动到新中心，并同步离开视区的区块。
      *
+     * 首先向客户端发送新的视区中心，然后由 `ChunkView::MoveCenter` 对区块调度器 `.m_Batches` 构建发送队列 `.m_PendingChunks`：
      *
-     * 向客户端发送待卸载区块。
-     * 删除订阅者的待卸载区块映射 `m_BlockUpdates.m_Chunks` ，和发布者对应待卸载区块的订阅映射
-     * `m_World.m_BlockUpdateSubscribers`，在订阅者待更新事件缓冲 `m_BlockUpdates.m_Pending` 中 删除所有包含在待卸载区块 区块内的待更新方块事件
+     * - 保留仍在新视区内的已发送区块；
      *
-     * @note  `m_BlockUpdates.m_Pending` 不由本函数添加新的事件，添加新的事件发生在玩家和方块交互
-     * (比如破坏方块)，本函数主要处理客户端和服务端的区块通信。  `m_BlockUpdates.m_Chunks` 和 `m_BlockUpdates.m_Pending`
-     * 也不添加新的映射关系，实际添加映射关系发生在 `.m_PendingChunks` 向客户端发送区块 `SendChunkBatch()` 时
+     * - 收集并移除离开视区的已发送区块；
+     *
+     * - 按中心向外圈的顺序，将新进入视区且尚未发送的区块加入待发队列。
+     *
+     * 对每个离开视区的区块，本函数会：
+     *
+     * - 从 `m_BlockUpdates` 和 `m_World` 的订阅映射中注销当前连接 (映射)；
+     *
+     * - 删除订阅缓冲 `m_BlockUpdates.m_Pending` 中属于这些区块的待发送方块更新；
+     *
+     * - 向客户端发送区块卸载包。
+     *
+     * 如果发生了区块卸载，还会清空已记录的玩家快照修订号，使下一轮玩家同步重新过滤当前可见的玩家。
+     *
+     * @param a_Center 客户端新的区块中心坐标。
+     * @return 视区中心包和所有区块卸载包均发送成功时返回 true；任一发送失败时
+     *         返回 false，调用方应结束当前连接。
+     * @note 本函数不会向新区块登记方块更新订阅，也不会添加方块事件；这些操作
+     *       在后续 `SendChunkBatch` 获取区块快照时完成。
      */
     bool UpdateChunkView(ChunkCoordinates a_Center);
 
@@ -117,6 +135,9 @@ class Protocol {
      *
      */
     bool SendPendingBlockUpdates();
+    bool SyncVisiblePlayers();
+    void PublishPlayerPose();
+    bool IsPlayerReady() const;
     bool HasSentBlockChunk(BlockPosition a_Position) const;
     bool SendCurrentBlockState(BlockPosition a_Position);
 
@@ -182,10 +203,14 @@ class Protocol {
                                                            const KeepAliveState&                 a_KeepAlive) const;
     void                                  RunPlayLoop();
 
-    int                                      m_Socket;
-    std::string                              m_StatusResponse;
-    std::shared_ptr<const ConfigurationData> m_ConfigurationData;
-    std::shared_ptr<World>                   m_World;
-    std::unique_ptr<BlockUpdateSubscription> m_BlockUpdates;  // 对`m_World`订阅更新
-    ClientSession                            m_Session;       // 客户端连接信息，包含玩家和区块信息
+    int                                              m_Socket;
+    std::string                                      m_StatusResponse;
+    std::shared_ptr<const ConfigurationData>         m_ConfigurationData;
+    std::shared_ptr<World>                           m_World;
+    std::shared_ptr<PlayerRegistry>                  m_Players;
+    std::unique_ptr<BlockUpdateSubscription>         m_BlockUpdates;        // 对`m_World`订阅更新
+    ClientSession                                    m_Session;             // 客户端连接信息，包含玩家和区块信息
+    std::unordered_map<std::int32_t, PlayerSnapshot> m_VisiblePlayers;      // 此客户端已经收到的玩家实体和姿态。
+    std::optional<std::uint64_t>                     m_SeenPlayerRevision;  // 最近一次处理过的全服玩家快照修订号；空值表示下次强制同步。
+    std::chrono::steady_clock::time_point            m_NextPlayerSync = std::chrono::steady_clock::time_point::min();
 };

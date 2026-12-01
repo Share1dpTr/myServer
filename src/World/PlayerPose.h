@@ -10,4 +10,6 @@ struct PlayerPose {
     // 这是客户端报告的状态，供会话记录。
     bool OnGround = false;
     bool HorizontalCollision = false;
+
+    bool operator==(const PlayerPose&) const = default;
 };

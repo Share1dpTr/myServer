@@ -113,12 +113,12 @@ void BlockUpdateSubscription::Enqueue(Update a_Update) {
         return;
     }
     m_Pending.push_back(a_Update);
-    if (m_HasPending.exchange(true)) { return; }
+    if (m_HasPending.exchange(true)) { return; }  // 已经有待更新方块事件了，不需要重复唤醒订阅者
 
-    // 只在队列从未唤醒变成待处理时通知连接线程。
+    // 唤醒订阅者的事件循环，通知有新的待更新方块事件
     while (eventfd_write(m_WakeFd, 1) < 0) {
         if (errno == EINTR) { continue; }
-        break;
+        break;  // 失败时不再尝试唤醒，订阅者会在下一次轮询时检查 m_HasPending
     }
 }
 

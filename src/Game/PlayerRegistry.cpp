@@ -1,0 +1,48 @@
+#include "PlayerRegistry.h"
+
+#include <algorithm>
+#include <limits>
+#include <utility>
+
+std::optional<std::int32_t> PlayerRegistry::Register(PlayerProfile a_Profile) {
+    const std::lock_guard Lock(m_Mutex);
+    if ((m_NextEntityId > std::numeric_limits<std::int32_t>::max()) ||
+        std::ranges::any_of(m_Players, [&](const auto& a_Player) { return a_Player.second.Profile.Uuid == a_Profile.Uuid; })) {
+        return std::nullopt;
+    }
+
+    const auto EntityId = static_cast<std::int32_t>(m_NextEntityId++);
+    m_Players.emplace(EntityId, Entry{std::move(a_Profile), std::nullopt});
+    return EntityId;
+}
+
+void PlayerRegistry::Remove(std::int32_t a_EntityId) {
+    const std::lock_guard Lock(m_Mutex);
+    const auto            Player = m_Players.find(a_EntityId);
+    if (Player == m_Players.end()) { return; }
+
+    if (Player->second.Pose) { ++m_Revision; }
+    m_Players.erase(Player);
+}
+
+void PlayerRegistry::PublishPose(std::int32_t a_EntityId, const PlayerPose& a_Pose) {
+    const std::lock_guard Lock(m_Mutex);
+    auto&                 Pose = m_Players.at(a_EntityId).Pose;
+    if (Pose == a_Pose) { return; }
+
+    Pose = a_Pose;
+    ++m_Revision;
+}
+
+std::optional<PlayerRegistry::Snapshot> PlayerRegistry::SnapshotIfChanged(std::optional<std::uint64_t> a_KnownRevision, std::int32_t a_ViewerId) {
+    const std::lock_guard Lock(m_Mutex);
+    if (a_KnownRevision == m_Revision) { return std::nullopt; }
+
+    Snapshot Result{m_Revision, {}};
+    for (const auto& [EntityId, Player] : m_Players) {
+        if ((EntityId != a_ViewerId) && Player.Pose != std::nullopt) {
+            Result.Players.emplace(EntityId, PlayerSnapshot{Player.Profile, *Player.Pose});
+        }
+    }
+    return Result;
+}

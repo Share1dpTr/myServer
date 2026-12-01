@@ -16,7 +16,7 @@ int main() {
         return 1;
     }
 
-    if (!WorldUnderTest.SetBlock(-1, 63, -17, BlockType::Air) || (WorldUnderTest.GetBlock(-1, 63, -17) != BlockType::Air) ||
+    if (!WorldUnderTest.SetBlock({-1, 63, -17}, BlockType::Air) || (WorldUnderTest.GetBlock(-1, 63, -17) != BlockType::Air) ||
         (WorldUnderTest.GetBlock(-2, 63, -17) != BlockType::GrassBlock) || (WorldUnderTest.GetBlock(-1, 63, -16) != BlockType::GrassBlock)) {
         std::cerr << "Block write did not stay at the requested position\n";
         return 1;
@@ -30,10 +30,10 @@ int main() {
 
     constexpr auto LowestY  = ChunkData::MinY;
     constexpr auto HighestY = LowestY + static_cast<std::int32_t>(ChunkData::Height) - 1;
-    if (!WorldUnderTest.SetBlock(-1, LowestY, -17, BlockType::Dirt) || !WorldUnderTest.SetBlock(-1, HighestY, -17, BlockType::Dirt) ||
+    if (!WorldUnderTest.SetBlock({-1, LowestY, -17}, BlockType::Dirt) || !WorldUnderTest.SetBlock({-1, HighestY, -17}, BlockType::Dirt) ||
         (WorldUnderTest.GetBlock(-1, LowestY, -17) != BlockType::Dirt) || (WorldUnderTest.GetBlock(-1, HighestY, -17) != BlockType::Dirt) ||
         WorldUnderTest.GetBlock(-1, std::numeric_limits<std::int32_t>::min(), -17).has_value() ||
-        WorldUnderTest.SetBlock(-1, HighestY + 1, -17, BlockType::Dirt)) {
+        WorldUnderTest.SetBlock({-1, HighestY + 1, -17}, BlockType::Dirt)) {
         std::cerr << "Unexpected behavior at the world height limits\n";
         return 1;
     }

@@ -13,6 +13,7 @@
 #include "Protocol/PacketReader.h"
 #include "Protocol/PlayPacketEncoder.h"
 #include "Protocol/PlayerActionDecoder.h"
+#include "Protocol/PlayerEntityEncoder.h"
 #include "Protocol/PlayerMovementDecoder.h"
 #include "World/ChunkCoordinates.h"
 #include "World/FlatWorld.h"
@@ -74,6 +75,7 @@ using Clock                             = std::chrono::steady_clock;
 constexpr auto KeepAliveInterval        = std::chrono::seconds(15);
 constexpr auto KeepAliveResponseTimeout = std::chrono::seconds(30);
 constexpr auto PlayPacketReadTimeout    = std::chrono::seconds(5);
+constexpr auto PlayerSyncInterval       = std::chrono::milliseconds(50);
 
 bool ReadBoolean(std::span<const std::uint8_t> a_Input, std::size_t& a_Offset) {
     if (a_Offset >= a_Input.size()) { return false; }
@@ -114,14 +116,17 @@ bool IsValidUsername(std::string_view a_Username) {
 Protocol::Protocol(int                                      a_Socket,
                    std::string                              a_StatusResponse,
                    std::shared_ptr<const ConfigurationData> a_ConfigurationData,
-                   std::shared_ptr<World>                   a_World)
+                   std::shared_ptr<World>                   a_World,
+                   std::shared_ptr<PlayerRegistry>          a_Players)
     : m_Socket(a_Socket),
       m_StatusResponse(std::move(a_StatusResponse)),
       m_ConfigurationData(std::move(a_ConfigurationData)),
       m_World(std::move(a_World)),
+      m_Players(std::move(a_Players)),
       m_Session() {}
 
 Protocol::~Protocol() {
+    if (m_Session.EntityId) { m_Players->Remove(*m_Session.EntityId); }
     if (m_Socket >= 0) { close(m_Socket); }
 }
 
@@ -153,8 +158,9 @@ Protocol::PlayTaskResult Protocol::RunDuePlayTask(Clock::time_point a_Now, KeepA
 }
 
 Clock::time_point Protocol::NextPlayWakeTime(Clock::time_point a_PacketDeadline, const KeepAliveState& a_KeepAlive) const {
-    const auto& View = m_Session.View;
-    return std::min({a_PacketDeadline, a_KeepAlive.Deadline, View.NextBatchTime(), View.AcknowledgmentDeadline()});
+    const auto& View       = m_Session.View;
+    const auto  PlayerSync = IsPlayerReady() ? m_NextPlayerSync : Clock::time_point::max();
+    return std::min({a_PacketDeadline, a_KeepAlive.Deadline, View.NextBatchTime(), View.AcknowledgmentDeadline(), PlayerSync});
 }
 
 bool Protocol::SendPacket(const std::vector<std::uint8_t>& a_Payload) {
@@ -355,6 +361,9 @@ bool Protocol::HandleConfiguration() {
 }
 
 void Protocol::HandlePlay() {
+    m_Session.EntityId = m_Players->Register({m_Session.PlayerUUID, m_Session.Username});
+    if (m_Session.EntityId == std::nullopt) { return; }
+
     m_BlockUpdates = std::make_unique<BlockUpdateSubscription>(*m_World);
     if (m_BlockUpdates->WakeFd() < 0) {
         std::cerr << "Could not create block update wake descriptor: " << std::strerror(errno) << '\n';
@@ -370,7 +379,7 @@ bool Protocol::SendPlayInitialization() {
     m_Session.PendingTeleportId = InitialTeleportId;
     const auto& Pose            = m_Session.Pose;
 
-    return SendPacket(Protocol774::BuildPlayLoginPayload(static_cast<std::uint32_t>(ChunkView::ViewDistance))) &&
+    return SendPacket(Protocol774::BuildPlayLoginPayload(*m_Session.EntityId, static_cast<std::uint32_t>(ChunkView::ViewDistance))) &&
            SendPacket(Protocol774::BuildCreativeAbilitiesPayload()) &&
            SendPacket(Protocol774::BuildPlayerPositionPayload(*m_Session.PendingTeleportId, Pose.X, Pose.Y, Pose.Z)) &&
            SendPacket(Protocol774::BuildSpawnPositionPayload(FlatWorld::SpawnX, FlatWorld::SpawnY, FlatWorld::SpawnZ)) &&
@@ -382,6 +391,7 @@ bool Protocol::UpdateChunkView(ChunkCoordinates a_Center) {
 
     const auto UnloadedChunks = m_Session.View.MoveCenter(a_Center);
     m_BlockUpdates->ForgetChunks(UnloadedChunks);
+    if (!UnloadedChunks.empty()) { m_SeenPlayerRevision.reset(); }  // 当视区移动导致区块被卸载时，强制下一轮重新计算“当前客户端应该看到哪些玩家”。
     for (const auto& Chunk : UnloadedChunks) {
         if (!SendPacket(Protocol774::BuildUnloadChunkPayload(Chunk.X, Chunk.Z))) { return false; }
     }
@@ -401,6 +411,7 @@ bool Protocol::SendChunkBatch(Clock::time_point a_StartedAt) {
     if (!SendPacket(Protocol774::BuildChunkBatchFinishedPayload(static_cast<std::uint32_t>(Chunks.size())))) { return false; }
 
     View.MarkBatchSent(Chunks, a_StartedAt, Clock::now());
+    m_SeenPlayerRevision.reset();
     return true;
 }
 
@@ -412,6 +423,7 @@ bool Protocol::HandleTeleportConfirm(std::span<const std::uint8_t> a_Payload) {
     // 确认当前待处理的传送后，才开始接受移动更新。
     // 确认后置空等待新的传送
     m_Session.PendingTeleportId.reset();
+    PublishPlayerPose();
     return true;
 }
 
@@ -449,6 +461,7 @@ bool Protocol::HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const st
     if (m_Session.PendingTeleportId) { return true; }
 
     m_Session.Pose = *Pose;
+    PublishPlayerPose();
 
     const auto Center = ChunkFromPosition(Pose->X, Pose->Z);
     return (m_Session.View.Center() == Center) || UpdateChunkView(Center);
@@ -529,6 +542,56 @@ bool Protocol::SendPendingBlockUpdates() {
     return true;
 }
 
+bool Protocol::IsPlayerReady() const {
+    return m_Session.PlayerLoaded && !m_Session.PendingTeleportId;
+}
+
+void Protocol::PublishPlayerPose() {
+    if (IsPlayerReady()) { m_Players->PublishPose(*m_Session.EntityId, m_Session.Pose); }
+}
+
+bool Protocol::SyncVisiblePlayers() {
+    auto Snapshot = m_Players->SnapshotIfChanged(m_SeenPlayerRevision, *m_Session.EntityId);
+    if (Snapshot == std::nullopt) { return true; }  // m_SeenPlayerRevision 未改变，说明没有新的玩家加入或离开视区，直接返回成功。
+    m_SeenPlayerRevision = Snapshot->Revision;
+
+    auto& Players = Snapshot->Players;
+
+    // 移除不在客户端视区的玩家
+    std::erase_if(Players, [this](const auto& a_Player) {
+        const auto& Pose = a_Player.second.Pose;
+        return !m_Session.View.HasSentChunk(ChunkFromPosition(Pose.X, Pose.Z));
+    });
+
+    // 先移除消失的实体，允许同一个 UUID 断线重连后使用新的实体 ID
+    for (const auto& [EntityId, Player] : m_VisiblePlayers) {
+        if (Players.contains(EntityId)) { continue; }
+        if (!SendPacket(Protocol774::BuildRemovePlayerEntityPayload(EntityId)) ||
+            !SendPacket(Protocol774::BuildRemovePlayerInfoPayload(Player.Profile.Uuid))) {
+            return false;
+        }
+    }
+
+    // 添加新出现的实体，或更新已存在实体的姿态
+    for (const auto& [EntityId, Player] : Players) {
+        const auto Previous = m_VisiblePlayers.find(EntityId);
+        if (Previous == m_VisiblePlayers.end()) {
+            // 客户端必须先收到与实体 UUID 对应的玩家资料。
+            if (!SendPacket(Protocol774::BuildPlayerInfoPayload(Player.Profile)) ||
+                !SendPacket(Protocol774::BuildSpawnPlayerPayload(EntityId, Player))) {
+                return false;
+            }
+        } else if (Previous->second.Pose != Player.Pose) {
+            if (!SendPacket(Protocol774::BuildPlayerMovementPayload(EntityId, Player.Pose))) { return false; }
+            if ((Previous->second.Pose.Yaw != Player.Pose.Yaw) && !SendPacket(Protocol774::BuildPlayerHeadYawPayload(EntityId, Player.Pose.Yaw))) {
+                return false;
+            }
+        }
+    }
+    m_VisiblePlayers = std::move(Players);
+    return true;
+}
+
 bool Protocol::DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive) {
     switch (a_PacketId) {
         case ServerboundTeleportConfirm: return HandleTeleportConfirm(a_Payload);
@@ -542,7 +605,11 @@ bool Protocol::DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std:
         case Protocol774::ServerboundSetCarriedItem: return HandleSetCarriedItem(a_Payload);
         case Protocol774::ServerboundSetCreativeSlot: return HandleSetCreativeSlot(a_Payload);
         case Protocol774::ServerboundUseItemOn: return HandleUseItemOn(a_Payload);
-        case ServerboundPlayerLoaded: return a_Payload.empty();
+        case ServerboundPlayerLoaded:
+            if (!a_Payload.empty()) { return false; }
+            m_Session.PlayerLoaded = true;
+            PublishPlayerPose();
+            return true;
         default: return true;
     }
 }
@@ -561,6 +628,10 @@ void Protocol::RunPlayLoop() {
         if (TaskResult == PlayTaskResult::Sent) { continue; }
 
         if (!SendPendingBlockUpdates()) { return; }
+        if (IsPlayerReady() && Clock::now() >= m_NextPlayerSync) {
+            m_NextPlayerSync = Clock::now() + PlayerSyncInterval;
+            if (!SyncVisiblePlayers()) { return; }
+        }
         if (!CheckPlayReadDeadlines(Clock::now(), PacketDeadline)) { return; }
 
         switch (Reader.Read(m_Socket, MSG_DONTWAIT)) {
@@ -586,6 +657,7 @@ void Protocol::RunPlayLoop() {
         const auto WaitTime = std::chrono::ceil<std::chrono::milliseconds>(WakeTime - Clock::now());
         if (WaitTime.count() <= 0) { continue; }
 
+        // 等待套接字可读或 BlockUpdate 通知可读，或超时
         pollfd     Events[]{{m_Socket, POLLIN, 0}, {m_BlockUpdates->WakeFd(), POLLIN, 0}};
         const auto PollResult = poll(Events, 2, static_cast<int>(WaitTime.count()));
         if ((PollResult < 0) && (errno != EINTR)) { return; }

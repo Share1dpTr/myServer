@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 
 
 PROTOCOL_VERSION = 774
@@ -263,9 +264,11 @@ class ProtocolIntegrationTests(unittest.TestCase):
         self.assertEqual(read_packet(connection), self.configuration_packets[0])
         self.assertEqual(read_packet(connection), self.configuration_packets[1])
 
-    def _enter_play(self, connection):
+    def _enter_play(self, connection, username="Alex", player_uuid=None):
+        if player_uuid is None:
+            player_uuid = uuid.uuid4().bytes
         connection.sendall(make_handshake(self.port, next_state=2))
-        connection.sendall(frame(b"\x00" + encode_string("Alex") + bytes(16)))
+        connection.sendall(frame(b"\x00" + encode_string(username) + player_uuid))
         self.assertEqual(read_packet(connection)[0], 0x02)
         connection.sendall(frame(b"\x03"))
         self._read_configuration_start(connection)
@@ -404,7 +407,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self.assertEqual(play_packets[1], b"\x3e\x0d" + struct.pack(">ff", 0.05, 0.1))
             # Start Waiting for Level Chunks before the first chunk batch.
             self.assertEqual(play_packets[4], b"\x26\x0d\x00\x00\x00\x00")
-            self.assertEqual(struct.unpack_from(">i", play_packets[0], 1)[0], 1)
+            self.assertGreater(struct.unpack_from(">i", play_packets[0], 1)[0], 0)
 
             offset = 1 + 4 + 1
             world_count, offset = decode_varint(play_packets[0], offset)
@@ -803,6 +806,84 @@ class ProtocolIntegrationTests(unittest.TestCase):
             observer.settimeout(0.15)
             with self.assertRaises(socket.timeout):
                 observer.recv(1, socket.MSG_PEEK)
+
+    def test_players_spawn_move_and_despawn_in_each_others_view(self):
+        def enter_world(connection, name, player_uuid):
+            self._enter_play(connection, name, player_uuid)
+            init = [read_packet(connection) for _ in PLAY_INITIALIZATION_PACKET_IDS]
+            self.assertEqual([packet[0] for packet in init], PLAY_INITIALIZATION_PACKET_IDS)
+            entity_id, = struct.unpack_from(">i", init[0], 1)
+            distance = play_view_distance(init[0])
+            chunks = {struct.unpack_from(">ii", packet, 1) for packet in self._read_chunk_batch(connection)}
+            return entity_id, distance, chunks
+
+        def check_spawn(connection, entity_id, name, player_uuid, x=0.5, angles=bytes(3)):
+            self.assertEqual(read_packet(connection), b"\x44\x01\x01" + player_uuid + encode_string(name) + b"\x00")
+            self.assertEqual(
+                read_packet(connection),
+                b"\x01" + encode_varint(entity_id) + player_uuid + encode_varint(155)
+                + struct.pack(">ddd", x, 64.0, 0.5) + b"\x00" + angles + b"\x00",
+            )
+
+        def check_despawn(connection, entity_id, player_uuid):
+            self.assertEqual(read_packet(connection), b"\x4b\x01" + encode_varint(entity_id))
+            self.assertEqual(read_packet(connection), b"\x43\x01" + player_uuid)
+
+        def expect_no_packet(connection):
+            connection.settimeout(0.15)
+            try:
+                with self.assertRaises(socket.timeout):
+                    connection.recv(1, socket.MSG_PEEK)
+            finally:
+                connection.settimeout(3)
+
+        alex_uuid, steve_uuid = uuid.uuid4().bytes, uuid.uuid4().bytes
+        with self._connect() as alex, self._connect() as steve:
+            alex_id, distance, _ = enter_world(alex, "Alex", alex_uuid)
+            alex.sendall(frame(b"\x00\x01") + frame(b"\x2b"))
+            steve_id, _, steve_chunks = enter_world(steve, "Steve", steve_uuid)
+            self.assertNotEqual(alex_id, steve_id)
+
+            steve.sendall(frame(b"\x2b"))
+            expect_no_packet(alex)  # Player Loaded alone cannot publish before Teleport Confirm.
+            expect_no_packet(steve)
+            steve.sendall(frame(b"\x00\x01"))
+            check_spawn(alex, steve_id, "Steve", steve_uuid)
+            check_spawn(steve, alex_id, "Alex", alex_uuid)
+
+            steve.sendall(frame(b"\x1e" + struct.pack(">dddffB", 2.5, 64.0, 0.5, 90.0, 45.0, 1)))
+            self.assertEqual(
+                read_packet(alex),
+                b"\x23" + encode_varint(steve_id) + struct.pack(">ddddddffB", 2.5, 64.0, 0.5, 0, 0, 0, 90.0, 45.0, 1),
+            )
+            self.assertEqual(read_packet(alex), b"\x51" + encode_varint(steve_id) + b"\x40")
+            expect_no_packet(steve)
+
+            far_chunk = distance * 2 + 1
+            steve.sendall(frame(b"\x1d" + struct.pack(">dddB", far_chunk * 16 + 0.5, 64.0, 0.5, 1)))
+            self.assertEqual(read_packet(steve), b"\x5c" + encode_varint(far_chunk) + b"\x00")
+            for _ in steve_chunks:
+                self.assertEqual(read_packet(steve)[0], 0x25)
+            check_despawn(steve, alex_id, alex_uuid)
+            check_despawn(alex, steve_id, steve_uuid)
+
+            steve.sendall(frame(b"\x1d" + struct.pack(">dddB", 2.5, 64.0, 0.5, 1)))
+            self.assertEqual(read_packet(steve), b"\x5c\x00\x00")
+            check_spawn(alex, steve_id, "Steve", steve_uuid, x=2.5, angles=b"\x20\x40\x40")
+            expect_no_packet(steve)  # Alex's chunk has not been sent again.
+            self._acknowledge_chunk_batch(steve, 9.0)
+            chunks = self._read_chunk_batch(steve, 9)
+            self.assertEqual(struct.unpack_from(">ii", chunks[0], 1), (0, 0))
+            check_spawn(steve, alex_id, "Alex", alex_uuid)
+
+            steve.shutdown(socket.SHUT_WR)
+            check_despawn(alex, steve_id, steve_uuid)
+            with self._connect() as reconnected:
+                new_id, _, _ = enter_world(reconnected, "Steve", steve_uuid)
+                self.assertNotEqual(new_id, steve_id)
+                reconnected.sendall(frame(b"\x00\x01") + frame(b"\x2b"))
+                check_spawn(alex, new_id, "Steve", steve_uuid)
+                check_spawn(reconnected, alex_id, "Alex", alex_uuid)
 
     def test_missing_chunk_batch_acknowledgment_times_out_despite_keep_alive_reply(self):
         with self._connect() as connection:

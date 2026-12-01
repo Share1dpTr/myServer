@@ -38,10 +38,10 @@ constexpr std::uint8_t CreativeAbilities                   = 0x01 | 0x04 | 0x08;
 
 namespace Protocol774 {
 
-std::vector<std::uint8_t> BuildPlayLoginPayload(std::uint32_t a_ViewDistance) {
+std::vector<std::uint8_t> BuildPlayLoginPayload(std::int32_t a_EntityId, std::uint32_t a_ViewDistance) {
     std::vector<std::uint8_t> Payload;
     AppendVarInt(Payload, ClientboundLogin);         // 数据包 ID：进入游戏（Login）。
-    AppendInt32(Payload, 1);                         // 当前玩家的实体 ID。
+    AppendInt32(Payload, a_EntityId);                // 当前玩家的实体 ID。
     AppendByte(Payload, 0);                          // 是否为极限模式；0 表示否。
     AppendVarInt(Payload, 3);                        // 服务端提供的维度数量。
     AppendString(Payload, "minecraft:overworld");    // 主世界维度。

@@ -5,6 +5,7 @@
 #include "Server.h"
 
 #include "ConfigurationData.h"
+#include "Game/PlayerRegistry.h"
 #include "Protocol.h"
 #include "World/World.h"
 
@@ -123,6 +124,7 @@ int Server::Run() {
     if (!StartListening()) { return 1; }
 
     const auto SharedWorld = std::make_shared<World>();
+    const auto Players = std::make_shared<PlayerRegistry>();
     std::cout << ServerVersionName << " listening on port " << m_Port << '\n';
     while (true) {
         const int ClientSocket = accept(m_Listener, nullptr, nullptr);
@@ -134,8 +136,8 @@ int Server::Run() {
         }
 
         try {
-            std::thread([ClientSocket, StatusResponse = m_StatusResponse, Configuration, SharedWorld]() mutable {
-                Protocol protocol(ClientSocket, std::move(StatusResponse), Configuration, SharedWorld);
+            std::thread([ClientSocket, StatusResponse = m_StatusResponse, Configuration, SharedWorld, Players]() mutable {
+                Protocol protocol(ClientSocket, std::move(StatusResponse), Configuration, SharedWorld, Players);
                 protocol.Handle();
             }).detach();
         } catch (const std::system_error& Error) {

@@ -587,13 +587,15 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self.assertEqual(connection.recv(1), b"")
 
     def test_play_rejects_invalid_teleport_confirmation(self):
+        # Each early Play exit must release this UUID before the next login.
+        player_uuid = uuid.uuid4().bytes
         for packets in (
             (b"\x00\x02",),  # Wrong teleport ID.
             (b"\x00\x01\x00",),  # Trailing payload byte.
             (b"\x00\x01", b"\x00\x01"),  # Repeated confirmation.
         ):
             with self.subTest(packets=packets), self._connect() as connection:
-                self._enter_play(connection)
+                self._enter_play(connection, player_uuid=player_uuid)
                 for _ in PLAY_INITIALIZATION_PACKET_IDS:
                     read_packet(connection)
                 self._read_chunk_batch(connection)

@@ -98,7 +98,11 @@ snapshot into the build directory.
 - `src/main.cpp` handles command-line arguments.
 - `src/ConfigurationData.cpp` loads and validates the configuration snapshot.
 - `src/Server.cpp` owns the listening socket and status response.
-- `src/Protocol.cpp` handles each client's packet framing and protocol states.
+- `src/Protocol.cpp` owns the client socket and handles Handshake, Status, Login,
+  and Configuration. After Finish Configuration is acknowledged, it starts a Play session.
+- `src/Protocol/PlaySession.cpp` runs the per-client Play loop, including chunk
+  streaming, block interactions, and player visibility. Both stages use
+  `PacketReader` and `PacketWriter` for packet framing.
 - `src/World/ChunkData.h` defines chunk coordinates and in-memory block data.
 - `src/World/FlatWorld.cpp` generates the spawn platform and surrounding chunks.
 - `src/Protocol/ChunkDataSerializer.cpp` encodes a chunk as a protocol-774

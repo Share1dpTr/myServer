@@ -14,7 +14,9 @@ add_executable(myServer
 	src/Protocol/ChunkView.cpp
 	src/Protocol/CreativeInventoryDecoder.cpp
 	src/Protocol/PacketReader.cpp
+	src/Protocol/PacketWriter.cpp
 	src/Protocol/PlayPacketEncoder.cpp
+	src/Protocol/PlaySession.cpp
 	src/Protocol/PlayerActionDecoder.cpp
 	src/Protocol/PlayerEntityEncoder.cpp
 	src/Protocol/PlayerMovementDecoder.cpp

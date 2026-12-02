@@ -84,7 +84,7 @@ class World {
     // 调用方持有 m_Mutex，且订阅者已登记在此区块。
     void RemoveBlockUpdateSubscriber(ChunkCoordinates a_Chunk, BlockUpdateSubscription& a_Subscriber);
 
-    using Subscribers = std::unordered_set<BlockUpdateSubscription*>;
+    using Subscribers = std::unordered_set<BlockUpdateSubscription*>;  // 裸指针只登记订阅者，不拥有订阅者
 
     std::mutex                                                              m_Mutex;
     std::unordered_map<ChunkCoordinates, ChunkData, ChunkCoordinatesHash>   m_Chunks;

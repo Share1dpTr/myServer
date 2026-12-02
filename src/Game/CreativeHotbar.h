@@ -6,6 +6,7 @@
 enum class HotbarItem {
     Empty,
     Dirt,
+    GrassBlock,
 };
 
 struct CreativeHotbar {

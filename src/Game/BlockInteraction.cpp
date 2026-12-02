@@ -54,6 +54,11 @@ bool BlockInteraction::TryPlaceBlockInCreative(World&                         a_
                                                BlockPosition                  a_Target,
                                                HotbarItem                     a_Item,
                                                const BlockUpdateSubscription* a_Source) {
-    return (a_Item == HotbarItem::Dirt) && CanReachBlock(a_Pose, a_Clicked) && !IntersectsPlayer(a_Pose, a_Target) &&
-           a_World.TryPlaceBlock(a_Clicked, a_Target, BlockType::Dirt, a_Source);
+    BlockType Block;
+    switch (a_Item) {
+        case HotbarItem::Dirt: Block = BlockType::Dirt; break;
+        case HotbarItem::GrassBlock: Block = BlockType::GrassBlock; break;
+        default: return false;
+    }
+    return CanReachBlock(a_Pose, a_Clicked) && !IntersectsPlayer(a_Pose, a_Target) && a_World.TryPlaceBlock(a_Clicked, a_Target, Block, a_Source);
 }

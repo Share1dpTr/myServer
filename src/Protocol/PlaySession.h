@@ -120,7 +120,7 @@ class PlaySession {
      * @brief 处理创造模式客户端对物品槽位的设置。
      *
      * 数据包包含窗口槽位编号和物品数据。当前仅接受可以直接识别的空物品
-     * 或普通泥土；其他物品会映射为 `HotbarItem::Empty`。只有编号对应快捷栏
+     * 或普通的泥土、草方块；其他物品会映射为 `HotbarItem::Empty`。只有编号对应快捷栏
      * 的槽位才会更新 `m_Hotbar.Items`，其他有效槽位会被解析后忽略。
      *
      * @param a_Payload 数据包 ID 之后的载荷。

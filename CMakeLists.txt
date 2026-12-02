@@ -47,6 +47,13 @@ if(BUILD_TESTING)
 	target_include_directories(WorldTests PRIVATE src)
 	target_link_libraries(WorldTests PRIVATE Threads::Threads)
 	add_test(NAME WorldTests COMMAND WorldTests)
+	add_executable(CreativeInventoryDecoderTests
+		tests/CreativeInventoryDecoderTests.cpp
+		src/Protocol/CreativeInventoryDecoder.cpp
+	)
+	target_compile_features(CreativeInventoryDecoderTests PRIVATE cxx_std_20)
+	target_include_directories(CreativeInventoryDecoderTests PRIVATE src)
+	add_test(NAME CreativeInventoryDecoderTests COMMAND CreativeInventoryDecoderTests)
 	add_test(
 		NAME ProtocolIntegrationTests
 		COMMAND

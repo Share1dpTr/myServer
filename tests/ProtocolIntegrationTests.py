@@ -805,6 +805,14 @@ class ProtocolIntegrationTests(unittest.TestCase):
             use_item(player, next_clicked, 1, next_target, 0, 9)
             use_item(observer, next_clicked, 1, next_target, 0, 1)  # Independent hotbar state.
 
+            grass_block = b"\x01\x1b\x00\x00"  # Item ID 27, block state ID 8.
+            player.sendall(frame(b"\x37" + struct.pack(">h", 39) + grass_block))  # Hotbar index 3.
+            player.sendall(frame(b"\x34\x00\x03"))
+            use_item(player, next_clicked, 1, next_target, 8, 10)
+            self.assertEqual(read_packet(observer), block_update(next_target, 8))
+            player.sendall(frame(b"\x34\x00\x02"))  # Switch back to the empty slot.
+            use_item(player, next_target, 1, (3279, 65, 8), 0, 11)
+
             observer.settimeout(0.15)
             with self.assertRaises(socket.timeout):
                 observer.recv(1, socket.MSG_PEEK)

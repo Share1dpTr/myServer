@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../World/PlayerPose.h"
+#include "CreativeHotbar.h"
 
 #include <array>
 #include <cstdint>
@@ -19,6 +20,7 @@ struct PlayerProfile {
 struct PlayerSnapshot {
     PlayerProfile Profile;
     PlayerPose    Pose;
+    HotbarItem    MainHand;
 };
 
 // 全服共享玩家身份及已进入世界的玩家位置。快照由各连接线程自行发送。
@@ -33,7 +35,7 @@ class PlayerRegistry {
      * @brief 注册已登录玩家并分配唯一的实体 ID。
      *
      * 实体 ID 从 1 开始单调分配，已分配的 ID 不会复用。新注册玩家暂不公开
-     * 位置，只有调用 `PublishPose` 后才可能出现在其他连接的快照中。
+     * 位置，只有调用 `PublishState` 后才可能出现在其他连接的快照中。
      * 同一 UUID 同时只能存在一个注册项。
      *
      * @param a_Profile 玩家 UUID 和用户名。
@@ -55,18 +57,19 @@ class PlayerRegistry {
     void Remove(std::int32_t a_EntityId);
 
     /**
-     * @brief 发布玩家当前姿态，供其他连接同步其位置和朝向。
+     * @brief 同时发布玩家姿态和主手物品，供其他连接同步。
      *
-     * 姿态发生变化时递增全局修订号；姿态与上次相同时不修改修订号。
+     * 首次发布或任一字段变化时递增全局修订号。
      *
      * @param a_EntityId 已注册玩家的实体 ID。
      * @param a_Pose 玩家最新姿态。
+     * @param a_MainHand 玩家当前选中槽位中的物品。
      * @pre `a_EntityId` 必须存在于注册表中。
      * @throws std::out_of_range 当实体 ID 未注册时由内部 `unordered_map::at`
      *         抛出。
      * @note 该函数由 `m_Mutex` 保护，可从多个连接线程调用。
      */
-    void PublishPose(std::int32_t a_EntityId, const PlayerPose& a_Pose);
+    void PublishState(std::int32_t a_EntityId, const PlayerPose& a_Pose, HotbarItem a_MainHand);
 
     /**
      * @brief 获取自指定修订号以来发生变化的全量玩家快照。
@@ -86,10 +89,11 @@ class PlayerRegistry {
     struct Entry {
         PlayerProfile             Profile;
         std::optional<PlayerPose> Pose;  // 玩家完成传送并加载世界后才公开位置。
+        HotbarItem                MainHand = HotbarItem::Empty;
     };
 
     std::mutex                              m_Mutex;
     std::unordered_map<std::int32_t, Entry> m_Players;
     std::uint32_t                           m_NextEntityId = 1;
-    std::uint64_t                           m_Revision     = 0;  // 玩家可见状态修订号；首次发布或改变姿态、移除已发布玩家时递增。
+    std::uint64_t                           m_Revision     = 0;  // 玩家可见状态的修订号。
 };

@@ -175,7 +175,7 @@ bool PlaySession::HandleTeleportConfirm(std::span<const std::uint8_t> a_Payload)
     // 确认当前待处理的传送后，才开始接受移动更新。
     // 确认后置空等待新的传送
     m_PendingTeleportId.reset();
-    PublishPlayerPose();
+    PublishPlayerState();
     return true;
 }
 
@@ -213,7 +213,7 @@ bool PlaySession::HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const
     if (m_PendingTeleportId) { return true; }
 
     m_Pose = *Pose;
-    PublishPlayerPose();
+    PublishPlayerState();
 
     const auto Center = ChunkFromPosition(Pose->X, Pose->Z);
     return (m_View.Center() == Center) || UpdateChunkView(Center);
@@ -237,14 +237,19 @@ bool PlaySession::HandlePlayerAction(std::span<const std::uint8_t> a_Payload) {
 bool PlaySession::HandleSetCarriedItem(std::span<const std::uint8_t> a_Payload) {
     const auto Slot = Protocol774::DecodeCarriedSlot(a_Payload);
     if (Slot == std::nullopt) { return false; }
+    const auto Previous   = m_Hotbar.MainHand();
     m_Hotbar.SelectedSlot = *Slot;
+    if (Previous != m_Hotbar.MainHand()) { PublishPlayerState(); }
     return true;
 }
 
 bool PlaySession::HandleSetCreativeSlot(std::span<const std::uint8_t> a_Payload) {
     const auto Update = Protocol774::DecodeCreativeSlot(a_Payload);
     if (Update == std::nullopt) { return false; }
-    if (Update->HotbarIndex) { m_Hotbar.Items[*Update->HotbarIndex] = Update->Item; }
+    if (!Update->HotbarIndex) { return true; }
+    const auto Previous                  = m_Hotbar.MainHand();
+    m_Hotbar.Items[*Update->HotbarIndex] = Update->Item;
+    if (Previous != m_Hotbar.MainHand()) { PublishPlayerState(); }
     return true;
 }
 
@@ -257,7 +262,7 @@ bool PlaySession::HandleUseItemOn(std::span<const std::uint8_t> a_Payload) {
 
     //! 这次仅处理左手放置方块的情况，右手放置方块和世界边界碰撞的情况暂时不处理
     if (!m_PendingTeleportId && !Action->OffHand && !Action->WorldBorderHit && HasSentBlockChunk(Clicked) && HasSentBlockChunk(Target)) {
-        const auto Item = m_Hotbar.Items[m_Hotbar.SelectedSlot];
+        const auto Item = m_Hotbar.MainHand();
         (void)BlockInteraction::TryPlaceBlockInCreative(m_World, m_Pose, Clicked, Target, Item, m_BlockUpdates.get());
     }
 
@@ -298,8 +303,8 @@ bool PlaySession::IsPlayerReady() const {
     return m_PlayerLoaded && !m_PendingTeleportId;
 }
 
-void PlaySession::PublishPlayerPose() {
-    if (IsPlayerReady()) { m_Players.PublishPose(*m_EntityId, m_Pose); }
+void PlaySession::PublishPlayerState() {
+    if (IsPlayerReady()) { m_Players.PublishState(*m_EntityId, m_Pose, m_Hotbar.MainHand()); }
 }
 
 bool PlaySession::SyncVisiblePlayers() {
@@ -326,8 +331,9 @@ bool PlaySession::SyncVisiblePlayers() {
 
     // 添加新出现的实体，或更新已存在实体的姿态
     for (const auto& [EntityId, Player] : Players) {
-        const auto Previous = m_VisiblePlayers.find(EntityId);
-        if (Previous == m_VisiblePlayers.end()) {
+        const auto Previous     = m_VisiblePlayers.find(EntityId);
+        const bool NewlyVisible = Previous == m_VisiblePlayers.end();
+        if (NewlyVisible) {
             // 客户端必须先收到与实体 UUID 对应的玩家资料。
             if (!PacketWriter::Send(m_Socket, Protocol774::BuildPlayerInfoPayload(Player.Profile)) ||
                 !PacketWriter::Send(m_Socket, Protocol774::BuildSpawnPlayerPayload(EntityId, Player))) {
@@ -339,6 +345,10 @@ bool PlaySession::SyncVisiblePlayers() {
                 !PacketWriter::Send(m_Socket, Protocol774::BuildPlayerHeadYawPayload(EntityId, Player.Pose.Yaw))) {
                 return false;
             }
+        }
+        if (NewlyVisible || Previous->second.MainHand != Player.MainHand) {
+            // 有新玩家加载或者手持物块更新
+            if (!PacketWriter::Send(m_Socket, Protocol774::BuildMainHandEquipmentPayload(EntityId, Player.MainHand))) { return false; }
         }
     }
     m_VisiblePlayers = std::move(Players);
@@ -361,7 +371,7 @@ bool PlaySession::DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const s
         case ServerboundPlayerLoaded:
             if (!a_Payload.empty()) { return false; }
             m_PlayerLoaded = true;
-            PublishPlayerPose();
+            PublishPlayerState();
             return true;
         default: return true;
     }

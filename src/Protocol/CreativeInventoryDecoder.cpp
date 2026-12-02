@@ -1,5 +1,6 @@
 #include "CreativeInventoryDecoder.h"
 
+#include "ItemIds.h"
 #include "PacketDecoding.h"
 
 #include <limits>
@@ -10,8 +11,6 @@ using PacketDecoding::ReadBigEndian;
 using PacketDecoding::ReadVarInt;
 
 constexpr std::uint16_t FirstHotbarSlot  = 36;  // 玩家物品栏窗口中的快捷栏起点。
-constexpr std::uint32_t GrassBlockItemId = 27;
-constexpr std::uint32_t DirtItemId       = 28;
 constexpr std::uint32_t BlockStackLimit  = 64;
 
 bool ReadNonnegativeVarInt(std::span<const std::uint8_t> a_Payload, std::size_t& a_Offset, std::uint32_t& a_Value) {
@@ -52,8 +51,8 @@ std::optional<HotbarItem> ReadCreativeItem(std::span<const std::uint8_t> a_Paylo
 
     if ((Count > BlockStackLimit) || (Added != 0) || (Removed != 0)) { return HotbarItem::Empty; }
     switch (ItemId) {
-        case GrassBlockItemId: return HotbarItem::GrassBlock;
-        case DirtItemId: return HotbarItem::Dirt;
+        case Protocol774::ItemIds::GrassBlock: return HotbarItem::GrassBlock;
+        case Protocol774::ItemIds::Dirt: return HotbarItem::Dirt;
         default: return HotbarItem::Empty;
     }
 }

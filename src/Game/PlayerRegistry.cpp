@@ -25,12 +25,13 @@ void PlayerRegistry::Remove(std::int32_t a_EntityId) {
     m_Players.erase(Player);
 }
 
-void PlayerRegistry::PublishPose(std::int32_t a_EntityId, const PlayerPose& a_Pose) {
+void PlayerRegistry::PublishState(std::int32_t a_EntityId, const PlayerPose& a_Pose, HotbarItem a_MainHand) {
     const std::lock_guard Lock(m_Mutex);
-    auto&                 Pose = m_Players.at(a_EntityId).Pose;
-    if (Pose == a_Pose) { return; }
+    auto&                 Player = m_Players.at(a_EntityId);
+    if (Player.Pose == a_Pose && Player.MainHand == a_MainHand) { return; }
 
-    Pose = a_Pose;
+    Player.Pose = a_Pose;
+    Player.MainHand = a_MainHand;
     ++m_Revision;
 }
 
@@ -41,7 +42,7 @@ std::optional<PlayerRegistry::Snapshot> PlayerRegistry::SnapshotIfChanged(std::o
     Snapshot Result{m_Revision, {}};
     for (const auto& [EntityId, Player] : m_Players) {
         if ((EntityId != a_ViewerId) && Player.Pose != std::nullopt) {
-            Result.Players.emplace(EntityId, PlayerSnapshot{Player.Profile, *Player.Pose});
+            Result.Players.emplace(EntityId, PlayerSnapshot{Player.Profile, *Player.Pose, Player.MainHand});
         }
     }
     return Result;

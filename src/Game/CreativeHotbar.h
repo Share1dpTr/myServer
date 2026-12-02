@@ -14,4 +14,6 @@ struct CreativeHotbar {
 
     std::array<HotbarItem, SlotCount> Items{};
     std::size_t SelectedSlot = 0;
+
+    [[nodiscard]] HotbarItem MainHand() const { return Items[SelectedSlot]; }
 };

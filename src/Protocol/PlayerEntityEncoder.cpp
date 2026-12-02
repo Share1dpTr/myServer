@@ -1,5 +1,6 @@
 #include "PlayerEntityEncoder.h"
 
+#include "ItemIds.h"
 #include "PacketEncoding.h"
 
 #include <cmath>
@@ -18,6 +19,7 @@ constexpr std::uint32_t ClientboundPlayerInfoRemove = 0x43;
 constexpr std::uint32_t ClientboundPlayerInfoUpdate = 0x44;
 constexpr std::uint32_t ClientboundRemoveEntities = 0x4b;
 constexpr std::uint32_t ClientboundRotateHead = 0x51;
+constexpr std::uint32_t ClientboundSetEquipment = 0x64;
 constexpr std::uint32_t PlayerEntityType = 155;
 constexpr std::uint8_t AddPlayerAction = 0x01;
 
@@ -63,6 +65,27 @@ std::vector<std::uint8_t> BuildSpawnPlayerPayload(std::int32_t a_EntityId, const
     AppendByte(Payload, EncodeAngle(Pose.Yaw));
     AppendByte(Payload, EncodeAngle(Pose.Yaw));  // 头部朝向。
     AppendVarInt(Payload, 0);
+    return Payload;
+}
+
+std::vector<std::uint8_t> BuildMainHandEquipmentPayload(std::int32_t a_EntityId, HotbarItem a_Item) {
+    std::vector<std::uint8_t> Payload;
+    AppendVarInt(Payload, ClientboundSetEquipment);
+    AppendVarInt(Payload, static_cast<std::uint32_t>(a_EntityId));
+    AppendByte(Payload, 0);  // 主手槽位 0；最高位为 0 表示这是最后一个装备条目。
+
+    std::uint32_t ItemId;
+    switch (a_Item) {
+        case HotbarItem::GrassBlock: ItemId = ItemIds::GrassBlock; break;
+        case HotbarItem::Dirt: ItemId = ItemIds::Dirt; break;
+        default:
+            AppendVarInt(Payload, 0);  // 空物品栈到此结束。
+            return Payload;
+    }
+    AppendVarInt(Payload, 1);  // 快捷栏只跟踪物品类型，展示一件普通物品。
+    AppendVarInt(Payload, ItemId);
+    AppendVarInt(Payload, 0);  // 新增组件数。
+    AppendVarInt(Payload, 0);  // 移除组件数。
     return Payload;
 }
 

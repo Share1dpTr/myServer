@@ -827,13 +827,21 @@ class ProtocolIntegrationTests(unittest.TestCase):
             chunks = {struct.unpack_from(">ii", packet, 1) for packet in self._read_chunk_batch(connection)}
             return entity_id, distance, chunks
 
-        def check_spawn(connection, entity_id, name, player_uuid, x=0.5, angles=bytes(3)):
+        def check_main_hand(connection, entity_id, stack):
+            self.assertEqual(read_packet(connection), b"\x64" + encode_varint(entity_id) + b"\x00" + stack)
+
+        empty = b"\x00"
+        dirt = b"\x01\x1c\x00\x00"
+        grass = b"\x01\x1b\x00\x00"
+
+        def check_spawn(connection, entity_id, name, player_uuid, x=0.5, angles=bytes(3), stack=empty):
             self.assertEqual(read_packet(connection), b"\x44\x01\x01" + player_uuid + encode_string(name) + b"\x00")
             self.assertEqual(
                 read_packet(connection),
                 b"\x01" + encode_varint(entity_id) + player_uuid + encode_varint(155)
                 + struct.pack(">ddd", x, 64.0, 0.5) + b"\x00" + angles + b"\x00",
             )
+            check_main_hand(connection, entity_id, stack)
 
         def check_despawn(connection, entity_id, player_uuid):
             self.assertEqual(read_packet(connection), b"\x4b\x01" + encode_varint(entity_id))
@@ -854,12 +862,24 @@ class ProtocolIntegrationTests(unittest.TestCase):
             steve_id, _, steve_chunks = enter_world(steve, "Steve", steve_uuid)
             self.assertNotEqual(alex_id, steve_id)
 
-            steve.sendall(frame(b"\x2b"))
+            steve.sendall(frame(b"\x37\x00\x24" + dirt) + frame(b"\x2b"))
             expect_no_packet(alex)  # Player Loaded alone cannot publish before Teleport Confirm.
             expect_no_packet(steve)
             steve.sendall(frame(b"\x00\x01"))
-            check_spawn(alex, steve_id, "Steve", steve_uuid)
+            check_spawn(alex, steve_id, "Steve", steve_uuid, stack=dirt)
             check_spawn(steve, alex_id, "Alex", alex_uuid)
+
+            steve.sendall(frame(b"\x37\x00\x25" + grass))  # Inactive hotbar slot 1.
+            expect_no_packet(alex)
+            steve.sendall(frame(b"\x34\x00\x01"))
+            check_main_hand(alex, steve_id, grass)
+            steve.sendall(frame(b"\x37\x00\x25" + dirt))  # Replace item in the selected slot.
+            check_main_hand(alex, steve_id, dirt)
+            steve.sendall(frame(b"\x34\x00\x00"))  # Slot 0 also contains dirt.
+            expect_no_packet(alex)
+            steve.sendall(frame(b"\x34\x00\x02"))
+            check_main_hand(alex, steve_id, empty)
+            expect_no_packet(steve)
 
             steve.sendall(frame(b"\x1e" + struct.pack(">dddffB", 2.5, 64.0, 0.5, 90.0, 45.0, 1)))
             self.assertEqual(
@@ -877,9 +897,11 @@ class ProtocolIntegrationTests(unittest.TestCase):
             check_despawn(steve, alex_id, alex_uuid)
             check_despawn(alex, steve_id, steve_uuid)
 
+            steve.sendall(frame(b"\x37\x00\x26" + grass))
+            expect_no_packet(alex)
             steve.sendall(frame(b"\x1d" + struct.pack(">dddB", 2.5, 64.0, 0.5, 1)))
             self.assertEqual(read_packet(steve), b"\x5c\x00\x00")
-            check_spawn(alex, steve_id, "Steve", steve_uuid, x=2.5, angles=b"\x20\x40\x40")
+            check_spawn(alex, steve_id, "Steve", steve_uuid, x=2.5, angles=b"\x20\x40\x40", stack=grass)
             expect_no_packet(steve)  # Alex's chunk has not been sent again.
             self._acknowledge_chunk_batch(steve, 9.0)
             chunks = self._read_chunk_batch(steve, 9)

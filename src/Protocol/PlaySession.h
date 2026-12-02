@@ -91,7 +91,7 @@ class PlaySession {
      */
     bool SendPendingBlockUpdates();
     bool SyncVisiblePlayers();
-    void PublishPlayerPose();
+    void PublishPlayerState();
     bool IsPlayerReady() const;
     bool HasSentBlockChunk(BlockPosition a_Position) const;
     bool SendCurrentBlockState(BlockPosition a_Position);

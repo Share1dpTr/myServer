@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -103,13 +104,18 @@ class BlockUpdateSubscription {
         ChunkCoordinates Chunk;
     };
 
-    explicit BlockUpdateSubscription(World& a_World);
+    // 通知可能来自多个写线程，且可能晚于本批更新的消费或订阅的销毁。
+    class Wakeup {
+       public:
+        virtual ~Wakeup()              = default;
+        virtual void Notify() noexcept = 0;
+    };
+
+    explicit BlockUpdateSubscription(World& a_World, std::shared_ptr<Wakeup> a_Wakeup = {});
     ~BlockUpdateSubscription();
 
     BlockUpdateSubscription(const BlockUpdateSubscription&)            = delete;
     BlockUpdateSubscription& operator=(const BlockUpdateSubscription&) = delete;
-
-    [[nodiscard]] int WakeFd() const { return m_WakeFd; }
 
     /**
      * @brief 从订阅者的哈希表 `m_Chunks` 中删除区块，在发布者 `m_World` 的区块登记哈希表 `.m_BlockUpdateSubscribers` 中删除自己。最后在 `m_Pending`
@@ -119,37 +125,28 @@ class BlockUpdateSubscription {
     void ForgetChunks(std::span<const ChunkCoordinates> a_Chunks);
 
     /**
-     * @brief 取出当前待发送的方块位置事件，并清除 eventfd 唤醒状态。
-     *
-     * 函数会先清空 `a_Updates`。若原子标志 `m_HasPending` 为 false，表示没有
-     * 新事件，直接返回成功且不会访问待发队列或 eventfd。否则在
-     * `m_World.m_Mutex` 保护下检查队列溢出、消费 eventfd 中的唤醒计数，并
-     * 通过交换把 `m_Pending` 中的全部事件移动到 `a_Updates`。
+     * @brief 取出待发送的方块位置。同一批内每个世界坐标只出现一次，保留首次变更顺序。
      *
      * 事件只包含方块坐标和所在区块，不包含方块类型；调用方应根据坐标读取
      * 世界当前状态后再发送给客户端，以避免延迟事件覆盖更新的状态。
      *
      * @param[out] a_Updates 用于接收本批待发送事件；返回前总会被清空或覆盖。
-     * @return 成功取得事件或没有待处理事件时返回 true；待发队列曾溢出，
-     *         或读取 eventfd 失败时返回 false，调用方应结束当前连接。
-     * @note 读取与交换完成后会将 `m_HasPending` 重置为 false，使后续
-     *       `Enqueue` 能够再次写入 eventfd 唤醒连接线程。
+     * @return 若不同待发位置的数量超过队列上限，返回 false，调用方应结束当前连接。
+     * @note 互斥操作，使用 `std::mutex` 上锁
      */
     [[nodiscard]] bool TakePending(std::vector<Update>& a_Updates);
 
    private:
     friend class World;
 
-    /**
-     * @brief  通知该订阅者更新待发送缓冲`m_Pending`
-     * @note 内部无锁，需要在 `m_World.m_Mutex` 保护下调用
-     */
-    void Enqueue(Update a_Update);
+    // 持有世界锁时登记位置。返回的唤醒对象由调用方在解锁后通知。
+    [[nodiscard]] std::shared_ptr<Wakeup> Enqueue(Update a_Update);
 
     World&                                                     m_World;
-    int                                                        m_WakeFd;  // 用来在另一个线程修改方块时，唤醒当前连接的 Play 事件循环 < 0表示创建失败
-    std::atomic<bool>                                          m_HasPending{false};
-    std::unordered_set<ChunkCoordinates, ChunkCoordinatesHash> m_Chunks;   // 待更新区块的哈希表
-    std::vector<Update>                                        m_Pending;  // 待更新方块事件的缓冲 (通常包含方块操作的事件)
+    std::shared_ptr<Wakeup>                                    m_Wakeup;
+    std::atomic<bool>                                          m_HasPending{false};  // 记录是否有待发送的方块事件，保证在有数据时只唤醒一次
+    std::unordered_set<ChunkCoordinates, ChunkCoordinatesHash> m_Chunks;             // 此连接已经订阅的区块
+    std::vector<Update>                                        m_Pending;            // 待更新方块事件的缓冲 (通常包含方块操作的事件)
+    std::unordered_set<BlockPosition, BlockPositionHash>       m_PendingPositions;   // 记录待更新方块事件的位置
     bool                                                       m_Overflowed = false;
 };

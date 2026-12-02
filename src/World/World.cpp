@@ -2,11 +2,9 @@
 
 #include "FlatWorld.h"
 
-#include <sys/eventfd.h>
-#include <unistd.h>
 #include <algorithm>
 #include <cassert>
-#include <cerrno>
+#include <utility>
 
 ChunkData& World::GetOrGenerateChunk(ChunkCoordinates a_Coordinates) {
     const auto Existing = m_Chunks.find(a_Coordinates);
@@ -52,7 +50,7 @@ bool World::SetBlockImpl(BlockPosition                  a_Position,
     const auto Z = SplitBlockCoordinate(a_Position.Z);
 
     const ChunkCoordinates Coordinates{X.Chunk, Z.Chunk};
-    const std::lock_guard  Lock(m_Mutex);
+    std::unique_lock       Lock(m_Mutex);
     auto&                  Chunk   = GetOrGenerateChunk(Coordinates);
     const auto             Current = Chunk.GetBlock(X.Local, a_Position.Y, Z.Local);
 
@@ -70,10 +68,17 @@ bool World::SetBlockImpl(BlockPosition                  a_Position,
 
     // 通知所有这个区块的订阅者方块已经修改
     const auto Subscribers = m_BlockUpdateSubscribers.find(Coordinates);
+
     if (Subscribers == m_BlockUpdateSubscribers.end()) { return true; }
+
+    std::vector<std::shared_ptr<BlockUpdateSubscription::Wakeup>> Wakeups;
+
     for (auto* Subscriber : Subscribers->second) {
-        if (Subscriber != a_Source) { Subscriber->Enqueue({a_Position, Coordinates}); }
+        if (Subscriber == a_Source) { continue; }
+        if (auto Wakeup = Subscriber->Enqueue({a_Position, Coordinates})) { Wakeups.push_back(std::move(Wakeup)); }
     }
+    Lock.unlock();
+    for (const auto& Wakeup : Wakeups) { Wakeup->Notify(); }
     return true;
 }
 
@@ -81,19 +86,17 @@ void World::RemoveBlockUpdateSubscriber(ChunkCoordinates a_Chunk, BlockUpdateSub
     const auto Subscribers = m_BlockUpdateSubscribers.find(a_Chunk);
     assert(Subscribers != m_BlockUpdateSubscribers.end());
     Subscribers->second.erase(&a_Subscriber);
-    if (Subscribers->second.empty()) { m_BlockUpdateSubscribers.erase(Subscribers); }  // 一个区块没有订阅者了就卸载
+
+    // TODO: 只移除订阅记录；区块数据保留在内存中，以后可以考虑保存到磁盘。
+    if (Subscribers->second.empty()) { m_BlockUpdateSubscribers.erase(Subscribers); }
 }
 
-BlockUpdateSubscription::BlockUpdateSubscription(World& a_World) : m_World(a_World), m_WakeFd(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) {}
+BlockUpdateSubscription::BlockUpdateSubscription(World& a_World, std::shared_ptr<Wakeup> a_Wakeup)
+    : m_World(a_World), m_Wakeup(std::move(a_Wakeup)) {}
 
 BlockUpdateSubscription::~BlockUpdateSubscription() {
-    if (m_WakeFd < 0 /*fd调用失败*/) { return; }
-
-    {
-        const std::lock_guard Lock(m_World.m_Mutex);
-        for (const auto Chunk : m_Chunks) { m_World.RemoveBlockUpdateSubscriber(Chunk, *this); }
-    }
-    close(m_WakeFd);
+    const std::lock_guard Lock(m_World.m_Mutex);
+    for (const auto Chunk : m_Chunks) { m_World.RemoveBlockUpdateSubscriber(Chunk, *this); }
 }
 
 void BlockUpdateSubscription::ForgetChunks(std::span<const ChunkCoordinates> a_Chunks) {
@@ -103,38 +106,43 @@ void BlockUpdateSubscription::ForgetChunks(std::span<const ChunkCoordinates> a_C
     for (const auto Chunk : a_Chunks) {
         if (m_Chunks.erase(Chunk) != 0) { m_World.RemoveBlockUpdateSubscriber(Chunk, *this); }
     }
-    std::erase_if(m_Pending, [&](const Update& a_Update) { return !m_Chunks.contains(a_Update.Chunk); });
+    std::erase_if(m_Pending, [&](const Update& a_Update) {
+        if (m_Chunks.contains(a_Update.Chunk)) { return false; }
+        m_PendingPositions.erase(a_Update.Position);
+        return true;
+    });
+    if (m_Pending.empty() && !m_Overflowed) { m_HasPending.store(false); }
 }
 
-void BlockUpdateSubscription::Enqueue(Update a_Update) {
+std::shared_ptr<BlockUpdateSubscription::Wakeup> BlockUpdateSubscription::Enqueue(Update a_Update) {
     constexpr std::size_t MaxPendingUpdates = 4096;
     if (m_Pending.size() == MaxPendingUpdates) {
-        m_Overflowed = true;
-        return;
+        if (!m_PendingPositions.contains(a_Update.Position)) { m_Overflowed = true; }
+        return nullptr;
     }
-    m_Pending.push_back(a_Update);
-    if (m_HasPending.exchange(true)) { return; }  // 已经有待更新方块事件了，不需要重复唤醒订阅者
-
-    // 唤醒订阅者的事件循环，通知有新的待更新方块事件
-    while (eventfd_write(m_WakeFd, 1) < 0) {
-        if (errno == EINTR) { continue; }
-        break;  // 失败时不再尝试唤醒，订阅者会在下一次轮询时检查 m_HasPending
+    const auto [Entry, Inserted] = m_PendingPositions.insert(a_Update.Position);
+    if (!Inserted) { return nullptr; }  // 已经有相同位置的待更新方块事件，直接返回 nullptr。
+    try {
+        m_Pending.push_back(a_Update);
+    } catch (...) {
+        m_PendingPositions.erase(Entry);
+        throw;
     }
+    if (m_HasPending.exchange(true)) { return nullptr; }  // 已经有待发送的方块事件，直接返回 nullptr，保证在有数据时只唤醒一次。
+    return m_Wakeup;
 }
 
 bool BlockUpdateSubscription::TakePending(std::vector<Update>& a_Updates) {
     a_Updates.clear();
     if (!m_HasPending.load()) { return true; }
 
+    // m_Wakeup 的清空Consume() 放在Protocol::RunPlayLoop()的末尾了，提前唤醒
+
     const std::lock_guard Lock(m_World.m_Mutex);
     if (m_Overflowed) { return false; }
 
-    eventfd_t Signal;
-    while (eventfd_read(m_WakeFd, &Signal) < 0) {
-        if (errno != EINTR) { return false; }
-    }
-
     m_Pending.swap(a_Updates);
+    m_PendingPositions.clear();
     m_HasPending.store(false);
     return true;
 }

@@ -33,6 +33,7 @@
 #include <vector>
 
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -112,6 +113,34 @@ bool IsValidUsername(std::string_view a_Username) {
 }
 
 }  // namespace
+
+class Protocol::BlockUpdateSignal final : public BlockUpdateSubscription::Wakeup {
+   public:
+    BlockUpdateSignal() = default;
+    ~BlockUpdateSignal() override {
+        if (m_Fd >= 0) { close(m_Fd); }
+    }
+    BlockUpdateSignal(const BlockUpdateSignal&)            = delete;
+    BlockUpdateSignal& operator=(const BlockUpdateSignal&) = delete;
+
+    [[nodiscard]] int Fd() const { return m_Fd; }
+
+    void Notify() noexcept override {
+        while (eventfd_write(m_Fd, 1) < 0 && errno == EINTR) {}
+        // EAGAIN 表示计数器已满，poll 已经能看到可读事件。
+    }
+
+    [[nodiscard]] bool Consume() const {
+        eventfd_t Count;
+        while (eventfd_read(m_Fd, &Count) < 0) {
+            if (errno != EINTR) { return errno == EAGAIN; }
+        }
+        return true;
+    }
+
+   private:
+    const int m_Fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+};
 
 Protocol::Protocol(int                                      a_Socket,
                    std::string                              a_StatusResponse,
@@ -364,11 +393,12 @@ void Protocol::HandlePlay() {
     m_Session.EntityId = m_Players->Register({m_Session.PlayerUUID, m_Session.Username});
     if (m_Session.EntityId == std::nullopt) { return; }
 
-    m_BlockUpdates = std::make_unique<BlockUpdateSubscription>(*m_World);
-    if (m_BlockUpdates->WakeFd() < 0) {
+    m_BlockUpdateSignal = std::make_shared<BlockUpdateSignal>();
+    if (m_BlockUpdateSignal->Fd() < 0) {
         std::cerr << "Could not create block update wake descriptor: " << std::strerror(errno) << '\n';
         return;
     }
+    m_BlockUpdates = std::make_unique<BlockUpdateSubscription>(*m_World, m_BlockUpdateSignal);
     if (!SendPlayInitialization() || !UpdateChunkView(FlatWorld::SpawnChunk)) { return; }
     RunPlayLoop();
 }
@@ -658,10 +688,13 @@ void Protocol::RunPlayLoop() {
         if (WaitTime.count() <= 0) { continue; }
 
         // 等待套接字可读或 BlockUpdate 通知可读，或超时
-        pollfd     Events[]{{m_Socket, POLLIN, 0}, {m_BlockUpdates->WakeFd(), POLLIN, 0}};
+        // 方块更新信号可能晚于队列消费到达，这里唤醒后立即消费了
+
+        pollfd     Events[]{{m_Socket, POLLIN, 0}, {m_BlockUpdateSignal->Fd(), POLLIN, 0}};
         const auto PollResult = poll(Events, 2, static_cast<int>(WaitTime.count()));
         if ((PollResult < 0) && (errno != EINTR)) { return; }
         if ((PollResult > 0) && (((Events[0].revents | Events[1].revents) & (POLLERR | POLLNVAL)) != 0)) { return; }
+        if (PollResult > 0 && (Events[1].revents & POLLIN) && !m_BlockUpdateSignal->Consume()) { return; }
     }
 }
 

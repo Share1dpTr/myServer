@@ -39,6 +39,8 @@ class Protocol {
     void Handle();
 
    private:
+    class BlockUpdateSignal;
+
     // 有待确认 ID 时，Deadline 是响应截止时间；否则是下次发送时间。
     struct KeepAliveState {
         using Clock = std::chrono::steady_clock;
@@ -208,6 +210,7 @@ class Protocol {
     std::shared_ptr<const ConfigurationData>         m_ConfigurationData;
     std::shared_ptr<World>                           m_World;
     std::shared_ptr<PlayerRegistry>                  m_Players;
+    std::shared_ptr<BlockUpdateSignal>               m_BlockUpdateSignal;
     std::unique_ptr<BlockUpdateSubscription>         m_BlockUpdates;        // 对`m_World`订阅更新
     ClientSession                                    m_Session;             // 客户端连接信息，包含玩家和区块信息
     std::unordered_map<std::int32_t, PlayerSnapshot> m_VisiblePlayers;      // 此客户端已经收到的玩家实体和姿态。

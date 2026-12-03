@@ -118,6 +118,9 @@ snapshot into the build directory.
   `src/Protocol/` for packet framing, encoding, and decoding.
 - `src/World/ChunkData.h` defines chunk coordinates and in-memory block data.
 - `src/World/FlatWorld.cpp` generates the spawn platform and surrounding chunks.
+- `src/World/BlockUpdateSubscription.cpp` tracks each connection's chunk subscriptions
+  and pending block updates.
+- `src/World/Storage/ChunkStorage.cpp` reads and writes saved chunk edits.
 - `src/Protocol/ChunkDataSerializer.cpp` encodes a chunk as a protocol-774
   Chunk Data and Light payload using the shared writers in
   `src/Protocol/PacketEncoding.h`.

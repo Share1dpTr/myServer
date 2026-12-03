@@ -1,6 +1,7 @@
 #include "PlaySession.h"
 
 #include "../Game/BlockInteraction.h"
+#include "../World/BlockUpdateSubscription.h"
 #include "../World/FlatWorld.h"
 #include "../World/World.h"
 #include "../Protocol/ChunkDataSerializer.h"

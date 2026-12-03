@@ -37,25 +37,8 @@ ChunkStorage::ChunkStorage(std::filesystem::path a_Directory) : m_Directory(std:
         }
         for (const auto& File : std::filesystem::directory_iterator(m_Directory)) {
             if (File.path().extension() != ".chunk") { continue; }
-            std::ifstream Input(File.path());
-            const auto Invalid = [&] { return std::runtime_error("Invalid chunk save: " + File.path().string()); };
-            ChunkCoordinates Coordinates{};
-            std::string Version;
-            std::size_t Count = 0;
-            if (!(Input >> Version >> Coordinates.X >> Coordinates.Z >> Count) || Version != Format ||
-                Count > Capacity || File.path().filename() != FileName(Coordinates)) { throw Invalid(); }
-            auto& Changes = m_Chunks[Coordinates];
-            for (std::size_t i = 0; i < Count; ++i) {
-                std::size_t Index = 0;
-                std::string Name;
-                if (!(Input >> Index >> Name) || Index >= Capacity) { throw Invalid(); }
-                const auto Block = std::ranges::find(BlockNames, Name);
-                if (Block == BlockNames.end() || !Changes.emplace(Index, static_cast<BlockType>(Block - BlockNames.begin())).second) {
-                    throw Invalid();
-                }
-            }
-            Input >> std::ws;
-            if (!Input.eof() || Input.bad()) { throw Invalid(); }
+            auto [Coordinates, Changes] = ReadChunkEdits(File.path());
+            m_Chunks.emplace(Coordinates, std::move(Changes));
         }
     } catch (...) {
         close(m_LockFd);
@@ -65,6 +48,29 @@ ChunkStorage::ChunkStorage(std::filesystem::path a_Directory) : m_Directory(std:
 
 ChunkStorage::~ChunkStorage() {
     close(m_LockFd);
+}
+
+std::pair<ChunkCoordinates, ChunkStorage::Edits> ChunkStorage::ReadChunkEdits(const std::filesystem::path& a_Path) {
+    std::ifstream Input(a_Path);
+    const auto Invalid = [&] { return std::runtime_error("Invalid chunk save: " + a_Path.string()); };
+    ChunkCoordinates Coordinates{};
+    std::string Version;
+    std::size_t Count = 0;
+    if (!(Input >> Version >> Coordinates.X >> Coordinates.Z >> Count) || Version != Format ||
+        Count > Capacity || a_Path.filename() != FileName(Coordinates)) { throw Invalid(); }
+    Edits Changes;
+    for (std::size_t i = 0; i < Count; ++i) {
+        std::size_t Index = 0;
+        std::string Name;
+        if (!(Input >> Index >> Name) || Index >= Capacity) { throw Invalid(); }
+        const auto Block = std::ranges::find(BlockNames, Name);
+        if (Block == BlockNames.end() || !Changes.emplace(Index, static_cast<BlockType>(Block - BlockNames.begin())).second) {
+            throw Invalid();
+        }
+    }
+    Input >> std::ws;
+    if (!Input.eof() || Input.bad()) { throw Invalid(); }
+    return {Coordinates, std::move(Changes)};
 }
 
 void ChunkStorage::Apply(ChunkData& a_Chunk) const {

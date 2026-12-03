@@ -1,3 +1,4 @@
+#include "World/BlockUpdateSubscription.h"
 #include "World/World.h"
 
 #include <array>

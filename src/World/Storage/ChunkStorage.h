@@ -1,10 +1,11 @@
 #pragma once
 
-#include "ChunkData.h"
+#include "../ChunkData.h"
 
 #include <filesystem>
 #include <map>
 #include <unordered_map>
+#include <utility>
 
 // 每个区块只保存被编辑过的格子，包括挖掉后留下的空气。
 class ChunkStorage {
@@ -19,6 +20,8 @@ class ChunkStorage {
 
    private:
     using Edits = std::map<std::size_t, BlockType>;
+
+    static std::pair<ChunkCoordinates, Edits> ReadChunkEdits(const std::filesystem::path& a_Path);
 
     std::filesystem::path                                             m_Directory;
     std::unordered_map<ChunkCoordinates, Edits, ChunkCoordinatesHash> m_Chunks;

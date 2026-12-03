@@ -21,8 +21,9 @@ add_executable(myServer
 	src/Protocol/PlayerEntityEncoder.cpp
 	src/Protocol/PlayerMovementDecoder.cpp
 	src/Server.cpp
+	src/World/BlockUpdateSubscription.cpp
 	src/World/ChunkData.cpp
-	src/World/ChunkStorage.cpp
+	src/World/Storage/ChunkStorage.cpp
 	src/World/FlatWorld.cpp
 	src/World/World.cpp
 )
@@ -40,8 +41,9 @@ if(BUILD_TESTING)
 	find_package(Python3 COMPONENTS Interpreter REQUIRED)
 	add_executable(WorldTests
 		tests/WorldTests.cpp
+		src/World/BlockUpdateSubscription.cpp
 		src/World/ChunkData.cpp
-		src/World/ChunkStorage.cpp
+		src/World/Storage/ChunkStorage.cpp
 		src/World/FlatWorld.cpp
 		src/World/World.cpp
 	)

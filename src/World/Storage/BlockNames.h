@@ -1,6 +1,6 @@
 #pragma once
 
-#include "BlockType.h"
+#include "../BlockType.h"
 
 #include <array>
 #include <string_view>

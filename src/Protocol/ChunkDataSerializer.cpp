@@ -1,9 +1,10 @@
 #include "ChunkDataSerializer.h"
 
 #include "../World/ChunkData.h"
-#include "BlockStateIds.h"
+#include "BlockRegistry.h"
 #include "PacketEncoding.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -16,14 +17,13 @@ using PacketEncoding::AppendInt32;
 using PacketEncoding::AppendUInt16;
 using PacketEncoding::AppendUInt64;
 using PacketEncoding::AppendVarInt;
-using Protocol774::BlockStateIds;
+using Protocol774::Blocks;
 
 constexpr std::uint32_t                ClientboundChunkDataAndLight = 0x2c;
 // Registry IDs in the order of Biome.
 constexpr std::array<std::uint32_t, 1> BiomeIds{40};
 
-constexpr unsigned BlockPaletteBits = 4;
-static_assert(BlockStateIds.size() <= (1U << BlockPaletteBits));
+static_assert(Blocks.size() <= 256);  // 协议的间接调色板最多使用 8 位。
 
 /**
  * @brief 将定宽整数从低位到高位打包到 64 位整数，再按大端序追加到缓冲区。
@@ -56,7 +56,7 @@ void AppendPackedValues(std::vector<std::uint8_t>& a_Output, std::size_t a_Count
  * @param[in] a_Blocks 区块段的 4096 个方块ID，按 X、Z、Y 的顺序排列，X 变化最快。
  */
 void AppendBlockStates(std::vector<std::uint8_t>& a_Output, std::span<const BlockType, ChunkData::BlocksPerSection> a_Blocks) {
-    std::array<std::uint16_t, BlockStateIds.size()> BlockCounts{};
+    std::array<std::uint16_t, Blocks.size()> BlockCounts{};
 
     for (const auto Block : a_Blocks) { ++BlockCounts[static_cast<std::size_t>(Block)]; }
     const auto AirCount = BlockCounts[static_cast<std::size_t>(BlockType::Air)];
@@ -64,15 +64,15 @@ void AppendBlockStates(std::vector<std::uint8_t>& a_Output, std::span<const Bloc
     AppendUInt16(a_Output, static_cast<std::uint16_t>(a_Blocks.size() - AirCount));
 
     // PaletteIndices 将方块类型映射到本段的调色板下标，Palette 存放协议注册表 ID。
-    std::array<std::uint8_t, BlockStateIds.size()>  PaletteIndices{};
-    std::array<std::uint32_t, BlockStateIds.size()> Palette{};
-    std::uint8_t                                    PaletteSize = 0;
+    std::array<std::uint8_t, Blocks.size()>  PaletteIndices{};
+    std::array<std::uint32_t, Blocks.size()> Palette{};
+    std::size_t                                     PaletteSize = 0;
 
     // 剔除不存在方块ID
     for (std::size_t Type = 0; Type < BlockCounts.size(); ++Type) {
         if (BlockCounts[Type] == 0) { continue; }
-        PaletteIndices[Type]   = PaletteSize;
-        Palette[PaletteSize++] = BlockStateIds[Type];
+        PaletteIndices[Type]   = static_cast<std::uint8_t>(PaletteSize);
+        Palette[PaletteSize++] = Blocks[Type].StateId;
     }
 
     if (PaletteSize == 1) {
@@ -83,9 +83,10 @@ void AppendBlockStates(std::vector<std::uint8_t>& a_Output, std::span<const Bloc
     }
 
     // 间接调色板先写位宽、条目数和注册表 ID，再逐方块打包调色板下标。
-    AppendByte(a_Output, BlockPaletteBits);
+    const auto BlockPaletteBits = std::max<unsigned>(4, std::bit_width(PaletteSize - 1));
+    AppendByte(a_Output, static_cast<std::uint8_t>(BlockPaletteBits));
     AppendVarInt(a_Output, PaletteSize);
-    for (std::uint8_t Index = 0; Index < PaletteSize; ++Index) { AppendVarInt(a_Output, Palette[Index]); }
+    for (std::size_t Index = 0; Index < PaletteSize; ++Index) { AppendVarInt(a_Output, Palette[Index]); }
     AppendPackedValues(a_Output, a_Blocks.size(), BlockPaletteBits,
                        [&](std::size_t a_Index) { return PaletteIndices[static_cast<std::size_t>(a_Blocks[a_Index])]; });
 }

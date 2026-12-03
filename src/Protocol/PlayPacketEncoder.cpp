@@ -1,7 +1,7 @@
 #include "PlayPacketEncoder.h"
 
 #include "BlockPositionCodec.h"
-#include "BlockStateIds.h"
+#include "BlockItemEncoding.h"
 #include "PacketEncoding.h"
 
 #include <cstddef>
@@ -28,6 +28,8 @@ constexpr std::uint32_t ClientboundLogin              = 0x30;
 constexpr std::uint32_t ClientboundPlayerAbilities    = 0x3e;
 constexpr std::uint32_t ClientboundPosition           = 0x46;
 constexpr std::uint32_t ClientboundUpdateViewPosition = 0x5c;
+constexpr std::uint32_t ClientboundSetHeldSlot         = 0x67;
+constexpr std::uint32_t ClientboundSetPlayerInventory  = 0x6a;
 constexpr std::uint32_t ClientboundSpawnPosition      = 0x5f;
 
 constexpr std::uint8_t GameEventStartWaitingForLevelChunks = 13;
@@ -152,7 +154,7 @@ std::vector<std::uint8_t> BuildBlockUpdatePayload(BlockPosition a_Position, Bloc
     std::vector<std::uint8_t> Payload;
     AppendVarInt(Payload, ClientboundBlockUpdate);
     AppendUInt64(Payload, PackBlockPosition(a_Position));
-    AppendVarInt(Payload, BlockStateIds[static_cast<std::size_t>(a_Block)]);
+    AppendVarInt(Payload, IdsFor(a_Block).StateId);
     return Payload;
 }
 
@@ -160,6 +162,21 @@ std::vector<std::uint8_t> BuildBlockChangedAckPayload(std::uint32_t a_Sequence) 
     std::vector<std::uint8_t> Payload;
     AppendVarInt(Payload, ClientboundBlockChangedAck);
     AppendVarInt(Payload, a_Sequence);
+    return Payload;
+}
+
+std::vector<std::uint8_t> BuildInventorySlotPayload(std::size_t a_Slot, BlockType a_Block) {
+    std::vector<std::uint8_t> Payload;
+    AppendVarInt(Payload, ClientboundSetPlayerInventory);
+    AppendVarInt(Payload, static_cast<std::uint32_t>(a_Slot));  // 玩家背包内的快捷栏编号为 0～8。
+    AppendBlockItem(Payload, a_Block);
+    return Payload;
+}
+
+std::vector<std::uint8_t> BuildSelectedSlotPayload(std::size_t a_Slot) {
+    std::vector<std::uint8_t> Payload;
+    AppendVarInt(Payload, ClientboundSetHeldSlot);
+    AppendVarInt(Payload, static_cast<std::uint32_t>(a_Slot));
     return Payload;
 }
 

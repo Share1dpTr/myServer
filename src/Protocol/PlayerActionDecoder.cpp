@@ -9,6 +9,15 @@
 
 namespace Protocol774 {
 
+std::optional<BlockPosition> DecodePickItemFromBlock(std::span<const std::uint8_t> a_Payload) {
+    std::size_t Offset = 0;
+    std::uint64_t Position = 0;
+    std::uint8_t IncludeData = 0;  // 普通方块没有额外的方块实体数据。
+    if (!PacketDecoding::ReadBigEndian(a_Payload, Offset, Position) || !PacketDecoding::ReadBigEndian(a_Payload, Offset, IncludeData) ||
+        IncludeData > 1 || Offset != a_Payload.size()) { return std::nullopt; }
+    return UnpackBlockPosition(Position);
+}
+
 std::optional<PlayerAction> DecodePlayerAction(std::span<const std::uint8_t> a_Payload) {
     std::size_t   Offset         = 0;
     std::uint32_t Action         = 0;
@@ -42,7 +51,7 @@ std::optional<UseItemOn> DecodeUseItemOn(std::span<const std::uint8_t> a_Payload
         return std::nullopt;
     }
 
-    // 光标的三个坐标用于描述命中点。泥土的落点只依赖被点击的方块面。
+    // 光标的三个坐标用于描述命中点。普通方块的落点只依赖被点击的方块面。
     for (int Axis = 0; Axis < 3; ++Axis) {
         float Cursor = 0.0F;
         if (!ReadFloat32(a_Payload, Offset, Cursor) || !std::isfinite(Cursor)) { return std::nullopt; }

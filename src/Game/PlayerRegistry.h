@@ -89,7 +89,7 @@ class PlayerRegistry {
     struct Entry {
         PlayerProfile             Profile;
         std::optional<PlayerPose> Pose;  // 玩家完成传送并加载世界后才公开位置。
-        HotbarItem                MainHand = HotbarItem::Empty;
+        HotbarItem                MainHand{};
     };
 
     std::mutex                              m_Mutex;

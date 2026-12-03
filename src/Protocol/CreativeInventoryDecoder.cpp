@@ -1,6 +1,6 @@
 #include "CreativeInventoryDecoder.h"
 
-#include "ItemIds.h"
+#include "BlockRegistry.h"
 #include "PacketDecoding.h"
 
 #include <limits>
@@ -22,7 +22,7 @@ std::optional<HotbarItem> ReadCreativeItem(std::span<const std::uint8_t> a_Paylo
     if (!ReadNonnegativeVarInt(a_Payload, a_Offset, Count)) { return std::nullopt; }
     if (Count == 0) {
         if (a_Offset != a_Payload.size()) { return std::nullopt; }
-        return HotbarItem::Empty;
+        return HotbarItem{};
     }
 
     std::uint32_t ItemId  = 0;
@@ -49,12 +49,9 @@ std::optional<HotbarItem> ReadCreativeItem(std::span<const std::uint8_t> a_Paylo
     }
     if (a_Offset != a_Payload.size()) { return std::nullopt; }
 
-    if ((Count > BlockStackLimit) || (Added != 0) || (Removed != 0)) { return HotbarItem::Empty; }
-    switch (ItemId) {
-        case Protocol774::ItemIds::GrassBlock: return HotbarItem::GrassBlock;
-        case Protocol774::ItemIds::Dirt: return HotbarItem::Dirt;
-        default: return HotbarItem::Empty;
-    }
+    if ((Count > BlockStackLimit) || (Added != 0) || (Removed != 0)) { return HotbarItem{BlockType::Air, true}; }
+    const auto Block = Protocol774::BlockForItem(ItemId);
+    return HotbarItem{Block, Block == BlockType::Air};
 }
 
 }  // namespace

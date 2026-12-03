@@ -103,6 +103,7 @@ class PlaySession {
     bool HandleChunkBatchReceived(std::span<const std::uint8_t> a_Payload);  // 向客户端发送区块完成后，处理向服务端回送的期望发送速率
     bool HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload);  // 更新玩家位置`m_Pose`
     bool HandlePlayerAction(std::span<const std::uint8_t> a_Payload);
+    bool HandlePickItemFromBlock(std::span<const std::uint8_t> a_Payload);
 
     /**
      * @brief 处理客户端切换快捷栏选中槽位的请求。
@@ -120,7 +121,7 @@ class PlaySession {
      * @brief 处理创造模式客户端对物品槽位的设置。
      *
      * 数据包包含窗口槽位编号和物品数据。当前仅接受可以直接识别的空物品
-     * 或普通的泥土、草方块；其他物品会映射为 `HotbarItem::Empty`。只有编号对应快捷栏
+     * 或已支持的普通方块；其他物品占用槽位，但主手按空手展示。只有编号对应快捷栏
      * 的槽位才会更新 `m_Hotbar.Items`，其他有效槽位会被解析后忽略。
      *
      * @param a_Payload 数据包 ID 之后的载荷。

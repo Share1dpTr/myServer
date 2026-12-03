@@ -41,6 +41,11 @@ BlockPosition BlockInteraction::PlacementTarget(BlockPosition a_Clicked, BlockFa
     return a_Clicked;
 }
 
+HotbarItem BlockInteraction::PickBlockInCreative(World& a_World, const PlayerPose& a_Pose, BlockPosition a_Position) {
+    if (!CanReachBlock(a_Pose, a_Position)) { return {}; }
+    return {a_World.GetBlock(a_Position.X, a_Position.Y, a_Position.Z).value_or(BlockType::Air)};
+}
+
 bool BlockInteraction::TryBreakBlockInCreative(World&                         a_World,
                                                const PlayerPose&              a_Pose,
                                                BlockPosition                  a_Position,
@@ -54,11 +59,6 @@ bool BlockInteraction::TryPlaceBlockInCreative(World&                         a_
                                                BlockPosition                  a_Target,
                                                HotbarItem                     a_Item,
                                                const BlockUpdateSubscription* a_Source) {
-    BlockType Block;
-    switch (a_Item) {
-        case HotbarItem::Dirt: Block = BlockType::Dirt; break;
-        case HotbarItem::GrassBlock: Block = BlockType::GrassBlock; break;
-        default: return false;
-    }
-    return CanReachBlock(a_Pose, a_Clicked) && !IntersectsPlayer(a_Pose, a_Target) && a_World.TryPlaceBlock(a_Clicked, a_Target, Block, a_Source);
+    return a_Item.Block != BlockType::Air && CanReachBlock(a_Pose, a_Clicked) && !IntersectsPlayer(a_Pose, a_Target) &&
+           a_World.TryPlaceBlock(a_Clicked, a_Target, a_Item.Block, a_Source);
 }

@@ -1,17 +1,12 @@
 #pragma once
 
+#include "BlockType.h"
 #include "ChunkCoordinates.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
-
-enum class BlockType : std::uint8_t {
-    Air,
-    GrassBlock,
-    Dirt,
-};
 
 enum class Biome : std::uint8_t {
     Plains,

@@ -498,7 +498,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
 
                 if section_index == 7:
                     self.assertEqual(block_count, 768)
-                    self.assertEqual(block_palette, [0, 8, 10])
+                    self.assertEqual(block_palette, [0, 9, 10])
                     self.assertEqual(packed_blocks[:-48], (0,) * 208)
                     self.assertEqual(packed_blocks[-48:-16], (0x2222222222222222,) * 32)
                     self.assertEqual(packed_blocks[-16:], (0x1111111111111111,) * 16)
@@ -715,16 +715,16 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 connection.settimeout(3)
 
         with self._connect() as player, self._connect() as observer, self._connect() as late_observer:
-            original, block = load_test_chunk(player, lambda: check_action(player, (0, 63, 0), 0, 1, 8))
-            self.assertEqual(surface_blocks(original), (768, 8, 8))
+            original, block = load_test_chunk(player, lambda: check_action(player, (0, 63, 0), 0, 1, 9))
+            self.assertEqual(surface_blocks(original), (768, 9, 9))
             observer_original, _ = load_test_chunk(observer)
-            self.assertEqual(surface_blocks(observer_original), (768, 8, 8))
+            self.assertEqual(surface_blocks(observer_original), (768, 9, 9))
 
             target = (block, 63, block)
-            check_action(player, (block - 15, 63, block), 0, 2, 8)  # In view but out of reach.
+            check_action(player, (block - 15, 63, block), 0, 2, 9)  # In view but out of reach.
             check_action(player, (block, 320, block), 0, 3, None)  # Outside world height.
             check_action(player, (0, 63, 0), 0, 4, None)  # Unloaded chunk.
-            check_action(player, target, 2, 5, 8)  # Only starting a break removes the block.
+            check_action(player, target, 2, 5, 9)  # Only starting a break removes the block.
             expect_no_update(observer)
 
             check_action(player, target, 0, 130, 0)
@@ -735,7 +735,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
             expect_no_update(observer)
 
             updated, _ = load_test_chunk(late_observer)
-            self.assertEqual(surface_blocks(updated), (767, 0, 8))
+            self.assertEqual(surface_blocks(updated), (767, 0, 9))
 
             observer.sendall(frame(b"\x1d" + struct.pack(">dddB", 0.5, 64.0, 0.5, 1)))
             self.assertEqual(read_packet(observer), b"\x5c\x00\x00")
@@ -759,14 +759,15 @@ class ProtocolIntegrationTests(unittest.TestCase):
             for _ in first_batch:
                 self.assertEqual(read_packet(connection)[0], 0x25)
             self._acknowledge_chunk_batch(connection, 9.0)
-            chunks = {struct.unpack_from(">ii", packet, 1) for packet in self._read_chunk_batch(connection, 9)}
+            chunks = {struct.unpack_from(">ii", packet, 1): packet for packet in self._read_chunk_batch(connection, 9)}
             self.assertIn((204, 0), chunks)
             self.assertIn((205, 0), chunks)
+            return chunks[(204, 0)]
 
         def block_update(position, state):
             return b"\x08" + pack_block_position(*position) + encode_varint(state)
 
-        def use_item(connection, clicked, face, target, state, sequence, hand=0, clicked_state=8):
+        def use_item(connection, clicked, face, target, state, sequence, hand=0, clicked_state=9):
             payload = (
                 b"\x3f" + encode_varint(hand) + pack_block_position(*clicked) + encode_varint(face)
                 + struct.pack(">fffBB", 0.5, 0.5, 0.5, 0, 0) + encode_varint(sequence)
@@ -791,7 +792,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
             use_item(player, clicked, 1, target, 10, 5)
             self.assertEqual(read_packet(observer), block_update(target, 10))
 
-            use_item(player, clicked, 5, (3280, 63, 7), 8, 6)  # Adjacent grass cannot be replaced.
+            use_item(player, clicked, 5, (3280, 63, 7), 9, 6)  # Adjacent grass cannot be replaced.
             cross_chunk = (3280, 64, 7)
             use_item(player, target, 5, cross_chunk, 10, 7, clicked_state=10)
             self.assertEqual(read_packet(observer), block_update(cross_chunk, 10))
@@ -805,13 +806,60 @@ class ProtocolIntegrationTests(unittest.TestCase):
             use_item(player, next_clicked, 1, next_target, 0, 9)
             use_item(observer, next_clicked, 1, next_target, 0, 1)  # Independent hotbar state.
 
-            grass_block = b"\x01\x1b\x00\x00"  # Item ID 27, block state ID 8.
+            grass_block = b"\x01\x1b\x00\x00"  # Item ID 27, block state ID 9.
             player.sendall(frame(b"\x37" + struct.pack(">h", 39) + grass_block))  # Hotbar index 3.
             player.sendall(frame(b"\x34\x00\x03"))
-            use_item(player, next_clicked, 1, next_target, 8, 10)
-            self.assertEqual(read_packet(observer), block_update(next_target, 8))
+            use_item(player, next_clicked, 1, next_target, 9, 10)
+            self.assertEqual(read_packet(observer), block_update(next_target, 9))
             player.sendall(frame(b"\x34\x00\x02"))  # Switch back to the empty slot.
             use_item(player, next_target, 1, (3279, 65, 8), 0, 11)
+
+            # Populate a section with >16 distinct states, including multibyte item and state IDs.
+            materials = [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7),
+                         (29, 11), (35, 14), (36, 15), (38, 17), (213, 2093), (93, 5108),
+                         (541, 6908), (11, 24485), (381, 28957), (59, 118), (628, 14842)]
+            placed = {}
+            for i, (item_id, state) in enumerate(materials):
+                x, z = 3276 + i // 6, 3 + i % 6
+                pos = (x, 64, z)
+                stack = b"\x01" + encode_varint(item_id) + b"\x00\x00"
+                player.sendall(frame(b"\x37\x00\x26" + stack))
+                use_item(player, (x, 63, z), 1, pos, state, 12 + i)
+                self.assertEqual(read_packet(observer), block_update(pos, state))
+                placed[pos] = state
+
+            with self._connect() as late_observer:
+                data = extract_chunk_data(load_test_chunks(late_observer))
+                # Seven uniform air sections, then terrain (3 single-byte palette IDs, 4 bits per block).
+                section = 7 * 6 + (2 + 1 + 1 + 3 + 256 * 8 + 2)
+                count, bits = struct.unpack_from(">HB", data, section)
+                self.assertEqual((count, bits), (len(placed) + 2, 5))
+                size, offset = decode_varint(data, section + 3)
+                palette = []
+                for _ in range(size):
+                    state, offset = decode_varint(data, offset)
+                    palette.append(state)
+                for (x, y, z), expected in placed.items():
+                    index = (y % 16) * 256 + z % 16 * 16 + x % 16
+                    word, = struct.unpack_from(">Q", data, offset + (index // 12) * 8)
+                    self.assertEqual(palette[(word >> (index % 12 * bits)) & 31], expected)
+
+            # Pick red concrete into a free slot; preserve the untracked stack in slot zero.
+            red = (3278, 64, 8)
+            observer.sendall(frame(b"\x37\x00\x24\x01\x08\x00\x00"))
+            pick = frame(b"\x23" + pack_block_position(*red) + b"\x00")
+            observer.sendall(pick)
+            self.assertEqual(read_packet(observer), b"\x6a\x01\x01" + encode_varint(628) + b"\x00\x00")
+            self.assertEqual(read_packet(observer), b"\x67\x01")
+            observer.sendall(frame(b"\x34\x00\x00") + pick)
+            self.assertEqual(read_packet(observer), b"\x67\x01")  # Reuse the existing stack.
+            top = (3278, 65, 8)
+            use_item(observer, red, 1, top, 14842, 2, clicked_state=14842)
+            self.assertEqual(read_packet(player), block_update(top, 14842))
+            observer.sendall(frame(b"\x28\x00" + pack_block_position(*top) + b"\x01\x03"))
+            self.assertEqual(read_packet(observer), block_update(top, 0))
+            self.assertEqual(read_packet(observer), b"\x04\x03")
+            self.assertEqual(read_packet(player), block_update(top, 0))
 
             observer.settimeout(0.15)
             with self.assertRaises(socket.timeout):

@@ -234,6 +234,24 @@ bool PlaySession::HandlePlayerAction(std::span<const std::uint8_t> a_Payload) {
     return SendCurrentBlockState(Position) && PacketWriter::Send(m_Socket, Protocol774::BuildBlockChangedAckPayload(Action->Sequence));
 }
 
+bool PlaySession::HandlePickItemFromBlock(std::span<const std::uint8_t> a_Payload) {
+    const auto Position = Protocol774::DecodePickItemFromBlock(a_Payload);
+    if (Position == std::nullopt) { return false; }
+    if (m_PendingTeleportId || !HasSentBlockChunk(*Position)) { return true; }
+    const auto Item = BlockInteraction::PickBlockInCreative(m_World, m_Pose, *Position);
+    if (Item.Block == BlockType::Air) { return true; }
+
+    const auto Slot = m_Hotbar.SlotForPick(Item);
+    if (m_Hotbar.Items[Slot] != Item) {  // 选中槽位为空
+        if (!PacketWriter::Send(m_Socket, Protocol774::BuildInventorySlotPayload(Slot, Item.Block))) { return false; }
+        m_Hotbar.Items[Slot] = Item;
+    }
+    if (!PacketWriter::Send(m_Socket, Protocol774::BuildSelectedSlotPayload(Slot))) { return false; }  // 切换到选中槽位
+    m_Hotbar.SelectedSlot = Slot;
+    PublishPlayerState();
+    return true;
+}
+
 bool PlaySession::HandleSetCarriedItem(std::span<const std::uint8_t> a_Payload) {
     const auto Slot = Protocol774::DecodeCarriedSlot(a_Payload);
     if (Slot == std::nullopt) { return false; }
@@ -365,6 +383,7 @@ bool PlaySession::DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const s
         case Protocol774::ServerboundMovePlayerLook:
         case Protocol774::ServerboundMovePlayerStatusOnly: return HandlePlayerMovement(a_PacketId, a_Payload);
         case Protocol774::ServerboundPlayerAction: return HandlePlayerAction(a_Payload);
+        case Protocol774::ServerboundPickItemFromBlock: return HandlePickItemFromBlock(a_Payload);
         case Protocol774::ServerboundSetCarriedItem: return HandleSetCarriedItem(a_Payload);
         case Protocol774::ServerboundSetCreativeSlot: return HandleSetCreativeSlot(a_Payload);
         case Protocol774::ServerboundUseItemOn: return HandleUseItemOn(a_Payload);

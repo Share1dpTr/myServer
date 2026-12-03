@@ -21,6 +21,9 @@ namespace BlockInteraction {
  */
 [[nodiscard]] BlockPosition PlacementTarget(BlockPosition a_Clicked, BlockFace a_Face);
 
+// 返回创造模式可选取(默认中键选取)的手持物。越界、够不到或目标为空气时返回空手。
+[[nodiscard]] HotbarItem PickBlockInCreative(World& a_World, const PlayerPose& a_Pose, BlockPosition a_Position);
+
 /**
  * @brief 尝试以创造模式破坏指定方块。
  *
@@ -46,7 +49,7 @@ namespace BlockInteraction {
  *
  * 放置成功需要同时满足：
  *
- * - 当前手持物品是普通泥土或草方块；
+ * - 当前手持物品是已支持的普通方块；
  *
  * - 玩家能够够到被点击的支撑方块；
  *

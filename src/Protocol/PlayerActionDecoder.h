@@ -8,6 +8,7 @@
 
 namespace Protocol774 {
 
+inline constexpr std::uint32_t ServerboundPickItemFromBlock = 0x23;
 inline constexpr std::uint32_t ServerboundPlayerAction = 0x28;
 inline constexpr std::uint32_t ServerboundUseItemOn    = 0x3f;
 
@@ -31,6 +32,7 @@ struct PlayerAction {
 
 /** @brief 解码 Player Action 的包体，字段缺失或无效时返回 std::nullopt。 */
 std::optional<PlayerAction> DecodePlayerAction(std::span<const std::uint8_t> a_Payload);
+std::optional<BlockPosition> DecodePickItemFromBlock(std::span<const std::uint8_t> a_Payload);
 
 /** @brief 客户端 Use Item On 数据包解码后供 Play 阶段处理的方块交互信息。 */
 struct UseItemOn {

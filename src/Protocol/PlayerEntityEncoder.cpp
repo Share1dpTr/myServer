@@ -1,6 +1,6 @@
 #include "PlayerEntityEncoder.h"
 
-#include "ItemIds.h"
+#include "BlockItemEncoding.h"
 #include "PacketEncoding.h"
 
 #include <cmath>
@@ -74,18 +74,7 @@ std::vector<std::uint8_t> BuildMainHandEquipmentPayload(std::int32_t a_EntityId,
     AppendVarInt(Payload, static_cast<std::uint32_t>(a_EntityId));
     AppendByte(Payload, 0);  // 主手槽位 0；最高位为 0 表示这是最后一个装备条目。
 
-    std::uint32_t ItemId;
-    switch (a_Item) {
-        case HotbarItem::GrassBlock: ItemId = ItemIds::GrassBlock; break;
-        case HotbarItem::Dirt: ItemId = ItemIds::Dirt; break;
-        default:
-            AppendVarInt(Payload, 0);  // 空物品栈到此结束。
-            return Payload;
-    }
-    AppendVarInt(Payload, 1);  // 快捷栏只跟踪物品类型，展示一件普通物品。
-    AppendVarInt(Payload, ItemId);
-    AppendVarInt(Payload, 0);  // 新增组件数。
-    AppendVarInt(Payload, 0);  // 移除组件数。
+    AppendBlockItem(Payload, a_Item.Block);
     return Payload;
 }
 

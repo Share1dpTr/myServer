@@ -30,7 +30,6 @@
 
 namespace {
 
-constexpr char ServerVersionName[] = "Minecraft 1.21.11";
 constexpr char Base64Alphabet[]    = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /**
@@ -65,7 +64,7 @@ Server::~Server() {
     if (m_Listener >= 0) { close(m_Listener); }
 }
 
-bool Server::LoadStatusResponse(std::string& a_Response) {
+bool Server::LoadStatusIcon(std::string& a_Icon) {
     std::ifstream IconFile("favicon.png", std::ios::binary);
     if (!IconFile) {
         std::cerr << "Could not open favicon.png; run the server from the project or build directory.\n";
@@ -78,10 +77,7 @@ bool Server::LoadStatusResponse(std::string& a_Response) {
         return false;
     }
 
-    a_Response = "{\"version\":{\"name\":\"" + std::string(ServerVersionName) + "\",\"protocol\":" + std::to_string(Protocol::ProtocolVersion) +
-                 "},\"players\":{\"max\":20,\"online\":0},\"description\":{\"text\":\"A minimal Minecraft status server\"},"
-                 "\"favicon\":\"data:image/png;base64," +
-                 EncodeBase64(Icon) + "\"}";
+    a_Icon = EncodeBase64(Icon);
     return true;
 }
 
@@ -110,7 +106,7 @@ bool Server::StartListening() {
 }
 
 int Server::Run() {
-    if (!LoadStatusResponse(m_StatusResponse)) { return 1; }
+    if (!LoadStatusIcon(m_StatusIcon)) { return 1; }
 
     auto        Configuration = std::make_shared<ConfigurationData>();
     std::string ConfigurationError;
@@ -125,7 +121,7 @@ int Server::Run() {
 
     const auto SharedWorld = std::make_shared<World>();
     const auto Players = std::make_shared<PlayerRegistry>();
-    std::cout << ServerVersionName << " listening on port " << m_Port << '\n';
+    std::cout << Protocol::VersionName << " listening on port " << m_Port << '\n';
     while (true) {
         const int ClientSocket = accept(m_Listener, nullptr, nullptr);
         if (ClientSocket < 0) {
@@ -136,8 +132,8 @@ int Server::Run() {
         }
 
         try {
-            std::thread([ClientSocket, StatusResponse = m_StatusResponse, Configuration, SharedWorld, Players]() mutable {
-                Protocol protocol(ClientSocket, std::move(StatusResponse), Configuration, SharedWorld, Players);
+            std::thread([ClientSocket, StatusIcon = m_StatusIcon, Configuration, SharedWorld, Players]() mutable {
+                Protocol protocol(ClientSocket, std::move(StatusIcon), Configuration, SharedWorld, Players);
                 protocol.Handle();
             }).detach();
         } catch (const std::system_error& Error) {

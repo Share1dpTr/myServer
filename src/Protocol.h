@@ -15,9 +15,10 @@ class World;
 class Protocol {
    public:
     static constexpr std::uint32_t ProtocolVersion = 774;
+    static constexpr char VersionName[] = "Minecraft 1.21.11";
 
     Protocol(int                                      a_Socket,
-             std::string                              a_StatusResponse,
+             std::string                              a_StatusIcon,
              std::shared_ptr<const ConfigurationData> a_ConfigurationData,
              std::shared_ptr<World>                   a_World,
              std::shared_ptr<PlayerRegistry>          a_Players);
@@ -61,7 +62,7 @@ class Protocol {
     bool IsConfigurationBrandPayload(std::span<const std::uint8_t> a_Payload);
 
     int                                      m_Socket;
-    std::string                              m_StatusResponse;
+    std::string                              m_StatusIcon;
     std::shared_ptr<const ConfigurationData> m_ConfigurationData;
     std::shared_ptr<World>                   m_World;
     std::shared_ptr<PlayerRegistry>          m_Players;

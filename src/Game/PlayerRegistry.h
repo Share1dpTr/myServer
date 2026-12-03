@@ -4,6 +4,7 @@
 #include "CreativeHotbar.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -85,6 +86,9 @@ class PlayerRegistry {
      */
     std::optional<Snapshot> SnapshotIfChanged(std::optional<std::uint64_t> a_KnownRevision, std::int32_t a_ViewerId);
 
+    // 玩家首次发布姿态后计为在线。
+    [[nodiscard]] std::size_t OnlineCount() const;
+
    private:
     struct Entry {
         PlayerProfile             Profile;
@@ -92,7 +96,7 @@ class PlayerRegistry {
         HotbarItem                MainHand{};
     };
 
-    std::mutex                              m_Mutex;
+    mutable std::mutex                              m_Mutex;
     std::unordered_map<std::int32_t, Entry> m_Players;
     std::uint32_t                           m_NextEntityId = 1;
     std::uint64_t                           m_Revision     = 0;  // 玩家可见状态的修订号。

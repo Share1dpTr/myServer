@@ -22,11 +22,11 @@ class Server {
 
    private:
     /**
-     * @brief 加载服务器状态响应 JSON 字符串。
-     * @param a_Response 输出参数，用于存储加载的 JSON 字符串。
+     * @brief 加载服务器图标并编码为 Base64。
+     * @param a_Icon 输出参数，用于存储编码后的图标。
      * @return 如果成功加载，则返回 true；否则返回 false。
      */
-    bool LoadStatusResponse(std::string& a_Response);
+    bool LoadStatusIcon(std::string& a_Icon);
 
     /**
      * @brief 启动服务器监听套接字。
@@ -36,6 +36,6 @@ class Server {
 
     std::uint16_t m_Port;
     int           m_Listener;
-    std::string   m_StatusResponse;
+    std::string   m_StatusIcon;
     std::string   m_ConfigurationSnapshotPath;
 };

@@ -65,12 +65,12 @@ bool IsValidUsername(std::string_view a_Username) {
 }  // namespace
 
 Protocol::Protocol(int                                      a_Socket,
-                   std::string                              a_StatusResponse,
+                   std::string                              a_StatusIcon,
                    std::shared_ptr<const ConfigurationData> a_ConfigurationData,
                    std::shared_ptr<World>                   a_World,
                    std::shared_ptr<PlayerRegistry>          a_Players)
     : m_Socket(a_Socket),
-      m_StatusResponse(std::move(a_StatusResponse)),
+      m_StatusIcon(std::move(a_StatusIcon)),
       m_ConfigurationData(std::move(a_ConfigurationData)),
       m_World(std::move(a_World)),
       m_Players(std::move(a_Players)) {}
@@ -104,11 +104,15 @@ std::optional<Protocol::HandshakeInfo> Protocol::ParseHandshake(std::span<const 
 }
 
 bool Protocol::SendStatusResponse() {
+    const auto Online = m_Players->OnlineCount();
+    const std::string Response = "{\"version\":{\"name\":\"" + std::string(VersionName) + "\",\"protocol\":" + std::to_string(ProtocolVersion) +
+        "},\"players\":{\"max\":20,\"online\":" + std::to_string(Online) + "},\"description\":{\"text\":\"A minimal Minecraft status server\"},"
+        "\"favicon\":\"data:image/png;base64," + m_StatusIcon + "\"}";
+
     std::vector<std::uint8_t> Payload;
-    Payload.reserve(m_StatusResponse.size() + 6);
+    Payload.reserve(Response.size() + 6);
     AppendVarInt(Payload, ClientboundStatusResponse);
-    AppendVarInt(Payload, static_cast<std::uint32_t>(m_StatusResponse.size()));       // JSON 字节数: VarInt.
-    Payload.insert(Payload.end(), m_StatusResponse.begin(), m_StatusResponse.end());  // JSON 字节载荷.
+    PacketEncoding::AppendString(Payload, Response);
     return PacketWriter::Send(m_Socket, Payload);
 }
 

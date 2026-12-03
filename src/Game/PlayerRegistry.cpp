@@ -47,3 +47,10 @@ std::optional<PlayerRegistry::Snapshot> PlayerRegistry::SnapshotIfChanged(std::o
     }
     return Result;
 }
+
+std::size_t PlayerRegistry::OnlineCount() const {
+    const std::lock_guard Lock(m_Mutex);
+    return static_cast<std::size_t>(std::ranges::count_if(m_Players, [](const auto& a_Player) {
+        return a_Player.second.Pose.has_value();
+    }));
+}

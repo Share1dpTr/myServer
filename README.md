@@ -2,7 +2,7 @@
 
 A small, standalone TCP server that implements the Minecraft Java Edition
 server-list status exchange, offline-mode login, Configuration, and a minimal
-protocol-774 Play session. It reports Minecraft 1.21.11, zero online players,
+protocol-774 Play session. It reports Minecraft 1.21.11, the current online player count,
 and the included server icon. Login does not authenticate players and echoes
 the UUID supplied by the client.
 

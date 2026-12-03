@@ -352,6 +352,38 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 icon_file.read(),
             )
 
+    def test_status_reports_ready_players_across_disconnect_and_reconnect(self):
+        def count_online():
+            with self._connect() as status:
+                status.sendall(make_handshake(self.port, next_state=1) + frame(b"\x00"))
+                return self._read_status(status)["players"]["online"]
+
+        def expect_online(expected):
+            deadline = time.monotonic() + 3
+            actual = count_online()
+            while actual != expected and time.monotonic() < deadline:
+                time.sleep(0.02)
+                actual = count_online()
+            self.assertEqual(actual, expected)
+
+        def start_play(connection):
+            self._enter_play(connection, "StatusPlayer", player_uuid)
+            for _ in PLAY_INITIALIZATION_PACKET_IDS:
+                read_packet(connection)
+            self._read_chunk_batch(connection)
+
+        player_uuid = uuid.uuid4().bytes
+        expect_online(0)
+        for _ in range(2):
+            with self._connect() as player:
+                start_play(player)
+                self.assertEqual(count_online(), 0)
+                player.sendall(frame(b"\x00\x01") + frame(b"\x2b"))
+                expect_online(1)
+                player.shutdown(socket.SHUT_WR)
+                self.assertEqual(player.recv(1), b"")
+            expect_online(0)
+
     def test_ping_payload_is_echoed(self):
         timestamp = 0x123456789ABCDEF0
         with self._connect() as connection:

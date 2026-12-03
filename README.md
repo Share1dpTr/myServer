@@ -41,6 +41,18 @@ path, pass it after the port:
 ./build/myServer 25565 /home/sharptr/myServer/data/registry-774.snapshot
 ```
 
+Block edits are saved under `data/world` relative to the working directory.
+Pass a third argument to choose another world directory:
+
+```sh
+./build/myServer 25565 data/registry-774.snapshot data/my-world
+```
+
+Each edited chunk stores its changed positions, including blocks replaced with
+air. The server applies those edits over the flat terrain on restart. A block
+change is saved before it is applied in memory. Use one server process per
+world directory.
+
 For a live connection test, first start the server, then start the capture helper
 before connecting a client:
 

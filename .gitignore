@@ -1,4 +1,5 @@
 /build/
 /registry-1.21.11.pcap
 /data/registry-774.snapshot
+/data/world/
 /tools/__pycache__/

@@ -209,8 +209,12 @@ class ProtocolIntegrationTests(unittest.TestCase):
         cls.snapshot_directory = tempfile.TemporaryDirectory()
         cls.snapshot_path = f"{cls.snapshot_directory.name}/configuration.snapshot"
         cls.configuration_packets = create_test_snapshot(cls.snapshot_path)
+        cls._start_server()
+
+    @classmethod
+    def _start_server(cls):
         cls.server = subprocess.Popen(
-            [cls.executable, str(cls.port), cls.snapshot_path],
+            [cls.executable, str(cls.port), cls.snapshot_path, f"{cls.snapshot_directory.name}/world"],
             cwd=cls.working_directory,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -222,6 +226,52 @@ class ProtocolIntegrationTests(unittest.TestCase):
             cls.server.terminate()
             cls.server.communicate()
             raise
+
+    def test_chunk_edits_survive_server_restart(self):
+        def enter_test_area(connection):
+            self._enter_play(connection)
+            for _ in PLAY_INITIALIZATION_PACKET_IDS:
+                read_packet(connection)
+            initial = self._read_chunk_batch(connection)
+            pose = struct.pack(">dddB", -0.5, 64.0, -1601.5, 1)
+            connection.sendall(frame(b"\x00\x01") + frame(b"\x1d" + pose))
+            self.assertEqual(read_packet(connection), b"\x5c" + encode_varint(0xffffffff) + encode_varint(-101 & 0xffffffff))
+            for _ in initial:
+                self.assertEqual(read_packet(connection)[0], 0x25)
+            self._acknowledge_chunk_batch(connection, 9.0)
+            self._read_chunk_batch(connection, 9)
+
+        def check_state(connection, pos, state):
+            self.assertEqual(read_packet(connection), b"\x08" + pack_block_position(*pos) + encode_varint(state))
+
+        def block_action(connection, action, pos, sequence, state):
+            connection.sendall(frame(b"\x28" + bytes([action]) + pack_block_position(*pos) + b"\x01" + encode_varint(sequence)))
+            check_state(connection, pos, state)
+            self.assertEqual(read_packet(connection), b"\x04" + encode_varint(sequence))
+
+        hole = (-1, 63, -1602)
+        with self._connect() as player:
+            enter_test_area(player)
+            block_action(player, 0, hole, 1, 0)
+            for sequence, (x, item, state) in enumerate(((-1, 36, 15), (0, 628, 14842)), 2):
+                clicked = (x, 63, -1603)
+                player.sendall(frame(b"\x37\x00\x24\x01" + encode_varint(item) + b"\x00\x00"))
+                use = b"\x3f\x00" + pack_block_position(*clicked) + b"\x01" + struct.pack(">fffBB", 0.5, 0.5, 0.5, 0, 0)
+                player.sendall(frame(use + encode_varint(sequence)))
+                check_state(player, clicked, 9)
+                check_state(player, (x, 64, -1603), state)
+                self.assertEqual(read_packet(player), b"\x04" + encode_varint(sequence))
+
+        cls = type(self)
+        cls.server.terminate()
+        cls.server.communicate(timeout=3)
+        cls._start_server()
+        with self._connect() as player:
+            enter_test_area(player)
+            block_action(player, 2, hole, 1, 0)
+            block_action(player, 2, (-1, 64, -1603), 2, 15)
+            block_action(player, 2, (0, 64, -1603), 3, 14842)
+            block_action(player, 2, (0, 63, -1603), 4, 9)
 
     @classmethod
     def tearDownClass(cls):

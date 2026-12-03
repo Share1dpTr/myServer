@@ -30,12 +30,12 @@ bool ParsePort(const char* a_Text, std::uint16_t& a_Port) {
 }  // namespace
 
 /**
- * @brief 参数使用 [端口号(默认25565)] [快照映射表]
+ * @brief 参数使用 [端口号(默认25565)] [快照映射表] [世界存档目录]
  *
  */
 int main(int a_Argc, char** a_Argv) {
-    if (a_Argc > 3) {
-        std::cerr << "Usage: " << a_Argv[0] << " [port] [configuration-snapshot]\n";
+    if (a_Argc > 4) {
+        std::cerr << "Usage: " << a_Argv[0] << " [port] [configuration-snapshot] [world-directory]\n";
         return 1;
     }
 
@@ -45,7 +45,8 @@ int main(int a_Argc, char** a_Argv) {
         return 1;
     }
 
-    const std::string ConfigurationSnapshot = (a_Argc == 3) ? a_Argv[2] : "data/registry-774.snapshot";
-    Server            Server(Port, ConfigurationSnapshot);
+    const std::string ConfigurationSnapshot = (a_Argc >= 3) ? a_Argv[2] : "data/registry-774.snapshot";
+    const std::string WorldDirectory = (a_Argc == 4) ? a_Argv[3] : "data/world";
+    Server            Server(Port, ConfigurationSnapshot, WorldDirectory);
     return Server.Run();
 }

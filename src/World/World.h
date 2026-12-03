@@ -2,6 +2,7 @@
 
 #include "BlockPosition.h"
 #include "ChunkData.h"
+#include "ChunkStorage.h"
 
 #include <atomic>
 #include <cstddef>
@@ -19,6 +20,8 @@ class BlockUpdateSubscription;
 /** @brief 保存所有连接共享的内存区块，按需生成缺失的区块。 */
 class World {
    public:
+    World() = default;
+    explicit World(const std::filesystem::path& a_SaveDirectory) : m_Storage(std::in_place, a_SaveDirectory) {}
     /**
      * @brief 让订阅者 `a_Subscriber` 获取区块快照，同时登记订阅区块 `m_BlockUpdateSubscribers` 方便后续发布者更新通知订阅者
      * @return `a_Coordinates` 对应区块数据的拷贝
@@ -86,6 +89,7 @@ class World {
 
     using Subscribers = std::unordered_set<BlockUpdateSubscription*>;  // 裸指针只登记订阅者，不拥有订阅者
 
+    std::optional<ChunkStorage>                                             m_Storage;
     std::mutex                                                              m_Mutex;
     std::unordered_map<ChunkCoordinates, ChunkData, ChunkCoordinatesHash>   m_Chunks;
     std::unordered_map<ChunkCoordinates, Subscribers, ChunkCoordinatesHash> m_BlockUpdateSubscribers;  // 每个区块包含的订阅者

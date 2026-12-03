@@ -57,8 +57,9 @@ std::string EncodeBase64(const std::vector<std::uint8_t>& a_Data) {
 
 }  // namespace
 
-Server::Server(std::uint16_t a_Port, std::string a_ConfigurationSnapshotPath)
-    : m_Port(a_Port), m_Listener(-1), m_ConfigurationSnapshotPath(std::move(a_ConfigurationSnapshotPath)) {}
+Server::Server(std::uint16_t a_Port, std::string a_ConfigurationSnapshotPath, std::string a_WorldDirectory)
+    : m_Port(a_Port), m_Listener(-1), m_ConfigurationSnapshotPath(std::move(a_ConfigurationSnapshotPath)),
+      m_WorldDirectory(std::move(a_WorldDirectory)) {}
 
 Server::~Server() {
     if (m_Listener >= 0) { close(m_Listener); }
@@ -115,11 +116,18 @@ int Server::Run() {
         return 1;
     }
 
+    std::shared_ptr<World> SharedWorld;
+    try {
+        SharedWorld = std::make_shared<World>(m_WorldDirectory);
+    } catch (const std::exception& Error) {
+        std::cerr << "Could not open world directory " << m_WorldDirectory << ": " << Error.what() << '\n';
+        return 1;
+    }
+
     // 忽略 SIGPIPE 信号，以防止在客户端断开连接时导致服务器崩溃。
     std::signal(SIGPIPE, SIG_IGN);
     if (!StartListening()) { return 1; }
 
-    const auto SharedWorld = std::make_shared<World>();
     const auto Players = std::make_shared<PlayerRegistry>();
     std::cout << Protocol::VersionName << " listening on port " << m_Port << '\n';
     while (true) {

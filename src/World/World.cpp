@@ -4,13 +4,17 @@
 
 #include <algorithm>
 #include <cassert>
+#include <iostream>
+#include <system_error>
 #include <utility>
 
 ChunkData& World::GetOrGenerateChunk(ChunkCoordinates a_Coordinates) {
     const auto Existing = m_Chunks.find(a_Coordinates);
     if (Existing != m_Chunks.end()) { return Existing->second; }
 
-    return m_Chunks.emplace(a_Coordinates, FlatWorld::GenerateChunk(a_Coordinates)).first->second;
+    auto Chunk = FlatWorld::GenerateChunk(a_Coordinates);
+    if (m_Storage != std::nullopt) { m_Storage->Apply(Chunk); }
+    return m_Chunks.emplace(a_Coordinates, std::move(Chunk)).first->second;
 }
 
 ChunkData World::GetChunkSnapshot(ChunkCoordinates a_Coordinates, BlockUpdateSubscription* a_Subscriber) {
@@ -64,6 +68,14 @@ bool World::SetBlockImpl(BlockPosition                  a_Position,
         if (Support.GetBlock(SupportX.Local, a_Support->Y, SupportZ.Local) == BlockType::Air) { return false; }
     }
     if (Current == a_Block) { return true; }
+    if (m_Storage) {
+        try {
+            m_Storage->SaveBlock(Coordinates, X.Local, a_Position.Y, Z.Local, a_Block);
+        } catch (const std::system_error& Error) {
+            std::cerr << "Could not save chunk (" << Coordinates.X << ", " << Coordinates.Z << "): " << Error.what() << '\n';
+            return false;
+        }
+    }
     Chunk.SetBlock(X.Local, a_Position.Y, Z.Local, a_Block);
 
     // 通知所有这个区块的订阅者方块已经修改
@@ -87,7 +99,7 @@ void World::RemoveBlockUpdateSubscriber(ChunkCoordinates a_Chunk, BlockUpdateSub
     assert(Subscribers != m_BlockUpdateSubscribers.end());
     Subscribers->second.erase(&a_Subscriber);
 
-    // TODO: 只移除订阅记录；区块数据保留在内存中，以后可以考虑保存到磁盘。
+    // 只移除订阅记录，区块数据保留在内存中。
     if (Subscribers->second.empty()) { m_BlockUpdateSubscribers.erase(Subscribers); }
 }
 

@@ -12,7 +12,7 @@ class ConfigurationData;
 
 class Server {
    public:
-    explicit Server(std::uint16_t a_Port, std::string a_ConfigurationSnapshotPath);
+    Server(std::uint16_t a_Port, std::string a_ConfigurationSnapshotPath, std::string a_WorldDirectory);
     ~Server();
 
     Server(const Server&)            = delete;
@@ -38,4 +38,5 @@ class Server {
     int           m_Listener;
     std::string   m_StatusIcon;
     std::string   m_ConfigurationSnapshotPath;
+    std::string   m_WorldDirectory;
 };

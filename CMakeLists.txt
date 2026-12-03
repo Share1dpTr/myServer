@@ -22,6 +22,7 @@ add_executable(myServer
 	src/Protocol/PlayerMovementDecoder.cpp
 	src/Server.cpp
 	src/World/ChunkData.cpp
+	src/World/ChunkStorage.cpp
 	src/World/FlatWorld.cpp
 	src/World/World.cpp
 )
@@ -40,6 +41,7 @@ if(BUILD_TESTING)
 	add_executable(WorldTests
 		tests/WorldTests.cpp
 		src/World/ChunkData.cpp
+		src/World/ChunkStorage.cpp
 		src/World/FlatWorld.cpp
 		src/World/World.cpp
 	)
@@ -54,6 +56,14 @@ if(BUILD_TESTING)
 	target_compile_features(CreativeInventoryDecoderTests PRIVATE cxx_std_20)
 	target_include_directories(CreativeInventoryDecoderTests PRIVATE src)
 	add_test(NAME CreativeInventoryDecoderTests COMMAND CreativeInventoryDecoderTests)
+	add_executable(ChunkDataSerializerTests
+		tests/ChunkDataSerializerTests.cpp
+		src/Protocol/ChunkDataSerializer.cpp
+		src/World/ChunkData.cpp
+	)
+	target_compile_features(ChunkDataSerializerTests PRIVATE cxx_std_20)
+	target_include_directories(ChunkDataSerializerTests PRIVATE src)
+	add_test(NAME ChunkDataSerializerTests COMMAND ChunkDataSerializerTests)
 	add_test(
 		NAME ProtocolIntegrationTests
 		COMMAND

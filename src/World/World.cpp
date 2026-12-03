@@ -148,7 +148,7 @@ bool BlockUpdateSubscription::TakePending(std::vector<Update>& a_Updates) {
     a_Updates.clear();
     if (!m_HasPending.load()) { return true; }
 
-    // m_Wakeup 的清空Consume() 放在Protocol::RunPlayLoop()的末尾了，提前唤醒
+    // m_Wakeup 的清空Consume() 放在PlaySession::RunPlayLoop()的末尾了，提前唤醒
 
     const std::lock_guard Lock(m_World.m_Mutex);
     if (m_Overflowed) { return false; }

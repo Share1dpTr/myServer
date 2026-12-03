@@ -12,20 +12,20 @@ class PlayerRegistry;
 struct PlayerProfile;
 class World;
 
-class Protocol {
+class Connection {
    public:
     static constexpr std::uint32_t ProtocolVersion = 774;
     static constexpr char VersionName[] = "Minecraft 1.21.11";
 
-    Protocol(int                                      a_Socket,
+    Connection(int                                      a_Socket,
              std::string                              a_StatusIcon,
              std::shared_ptr<const ConfigurationData> a_ConfigurationData,
              std::shared_ptr<World>                   a_World,
              std::shared_ptr<PlayerRegistry>          a_Players);
-    ~Protocol();
+    ~Connection();
 
-    Protocol(const Protocol&)            = delete;
-    Protocol& operator=(const Protocol&) = delete;
+    Connection(const Connection&)            = delete;
+    Connection& operator=(const Connection&) = delete;
 
     void Handle();
 

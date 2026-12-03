@@ -5,18 +5,18 @@ find_package(Threads REQUIRED)
 
 add_executable(myServer
 	src/main.cpp
-	src/ConfigurationData.cpp
+	src/Session/ConfigurationData.cpp
 	src/Game/BlockInteraction.cpp
 	src/Game/PlayerRegistry.cpp
-	src/Protocol.cpp
-	src/Protocol/ChunkBatchScheduler.cpp
+	src/Session/Connection.cpp
+	src/Session/ChunkBatchScheduler.cpp
 	src/Protocol/ChunkDataSerializer.cpp
-	src/Protocol/ChunkView.cpp
+	src/Session/ChunkView.cpp
 	src/Protocol/CreativeInventoryDecoder.cpp
 	src/Protocol/PacketReader.cpp
 	src/Protocol/PacketWriter.cpp
 	src/Protocol/PlayPacketEncoder.cpp
-	src/Protocol/PlaySession.cpp
+	src/Session/PlaySession.cpp
 	src/Protocol/PlayerActionDecoder.cpp
 	src/Protocol/PlayerEntityEncoder.cpp
 	src/Protocol/PlayerMovementDecoder.cpp

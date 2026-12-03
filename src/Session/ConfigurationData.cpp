@@ -3,7 +3,7 @@
 // Implements loading and validation of the protocol configuration snapshot
 
 #include "ConfigurationData.h"
-#include "Protocol/PacketDecoding.h"
+#include "../Protocol/PacketDecoding.h"
 
 #include <algorithm>
 #include <array>

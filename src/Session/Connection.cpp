@@ -1,12 +1,12 @@
-#include "Protocol.h"
+#include "Connection.h"
 
 #include "ConfigurationData.h"
-#include "Game/PlayerRegistry.h"
-#include "Protocol/PacketDecoding.h"
-#include "Protocol/PacketEncoding.h"
-#include "Protocol/PacketReader.h"
-#include "Protocol/PacketWriter.h"
-#include "Protocol/PlaySession.h"
+#include "../Game/PlayerRegistry.h"
+#include "../Protocol/PacketDecoding.h"
+#include "../Protocol/PacketEncoding.h"
+#include "../Protocol/PacketReader.h"
+#include "../Protocol/PacketWriter.h"
+#include "PlaySession.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -64,7 +64,7 @@ bool IsValidUsername(std::string_view a_Username) {
 
 }  // namespace
 
-Protocol::Protocol(int                                      a_Socket,
+Connection::Connection(int                                      a_Socket,
                    std::string                              a_StatusIcon,
                    std::shared_ptr<const ConfigurationData> a_ConfigurationData,
                    std::shared_ptr<World>                   a_World,
@@ -75,11 +75,11 @@ Protocol::Protocol(int                                      a_Socket,
       m_World(std::move(a_World)),
       m_Players(std::move(a_Players)) {}
 
-Protocol::~Protocol() {
+Connection::~Connection() {
     if (m_Socket >= 0) { close(m_Socket); }
 }
 
-std::optional<Protocol::HandshakeInfo> Protocol::ParseHandshake(std::span<const std::uint8_t> a_Payload) {
+std::optional<Connection::HandshakeInfo> Connection::ParseHandshake(std::span<const std::uint8_t> a_Payload) {
     // Minecraft 握手数据包格式：
     // [Protocol Version: VarInt] Minecraft 1.21.11 使用协议号 774。
     // ![Server Address: String = VarInt 长度 + UTF-8 字节] 用户填写的服务器地址，长度最大为 255 字节
@@ -103,7 +103,7 @@ std::optional<Protocol::HandshakeInfo> Protocol::ParseHandshake(std::span<const 
     return HandshakeInfo{ClientProtocol, Intent};
 }
 
-bool Protocol::SendStatusResponse() {
+bool Connection::SendStatusResponse() {
     const auto Online = m_Players->OnlineCount();
     const std::string Response = "{\"version\":{\"name\":\"" + std::string(VersionName) + "\",\"protocol\":" + std::to_string(ProtocolVersion) +
         "},\"players\":{\"max\":20,\"online\":" + std::to_string(Online) + "},\"description\":{\"text\":\"A minimal Minecraft status server\"},"
@@ -122,7 +122,7 @@ bool Protocol::SendStatusResponse() {
  * 服务器目录刷新时，客户端会发送状态请求数据包，服务器返回状态响应 JSON 字符串；
  * 当客户端在状态界面点击「Ping」按钮时，客户端会发送 Ping
  */
-void Protocol::HandleStatus() {
+void Connection::HandleStatus() {
     PacketReader Reader;
     while (const auto Packet = Reader.ReadBlocking(m_Socket)) {
         if ((Packet->Id == ServerboundStatusRequest) && Packet->Payload.empty()) {
@@ -140,7 +140,7 @@ void Protocol::HandleStatus() {
     }
 }
 
-bool Protocol::ParseLoginStart(std::span<const std::uint8_t> a_Payload, std::string& a_Username, std::array<std::uint8_t, 16>& a_PlayerUUID) {
+bool Connection::ParseLoginStart(std::span<const std::uint8_t> a_Payload, std::string& a_Username, std::array<std::uint8_t, 16>& a_PlayerUUID) {
     std::size_t      Offset = 0;
     std::string_view Username;
 
@@ -160,7 +160,7 @@ bool Protocol::ParseLoginStart(std::span<const std::uint8_t> a_Payload, std::str
     return true;
 }
 
-bool Protocol::SendLoginSuccess(const std::string& a_Username, const std::array<std::uint8_t, 16>& a_PlayerUUID) {
+bool Connection::SendLoginSuccess(const std::string& a_Username, const std::array<std::uint8_t, 16>& a_PlayerUUID) {
     std::vector<std::uint8_t> Payload;
     std::uint32_t             LoginSuccessProfilePropertyCount = 0;
     Payload.reserve(a_Username.size() + a_PlayerUUID.size() + 8);
@@ -172,7 +172,7 @@ bool Protocol::SendLoginSuccess(const std::string& a_Username, const std::array<
     return PacketWriter::Send(m_Socket, Payload);
 }
 
-bool Protocol::HandleLogin(PlayerProfile& a_Profile) {
+bool Connection::HandleLogin(PlayerProfile& a_Profile) {
     PacketReader Reader;
 
     if (const auto Start = Reader.ReadBlocking(m_Socket); !Start || (Start->Id != ServerboundLoginStart) ||
@@ -187,7 +187,7 @@ bool Protocol::HandleLogin(PlayerProfile& a_Profile) {
     return true;
 }
 
-bool Protocol::IsConfigurationSettings(std::span<const std::uint8_t> a_Payload) {
+bool Connection::IsConfigurationSettings(std::span<const std::uint8_t> a_Payload) {
     // Minecraft 配置设置数据包格式：
     // [Locale: String]          语言标识，VarInt 字节长度 + UTF-8 字节
     // [View Distance: Byte]     客户端视距设置
@@ -219,7 +219,7 @@ bool Protocol::IsConfigurationSettings(std::span<const std::uint8_t> a_Payload) 
     return (ChatMode <= 2) && (MainHand <= 1) && (ParticleStatus <= 2) && (Offset == a_Payload.size());
 }
 
-bool Protocol::IsConfigurationBrandPayload(std::span<const std::uint8_t> a_Payload) {
+bool Connection::IsConfigurationBrandPayload(std::span<const std::uint8_t> a_Payload) {
     static constexpr std::string_view BrandChannel = "minecraft:brand";
 
     std::size_t      Offset = 0;
@@ -229,7 +229,7 @@ bool Protocol::IsConfigurationBrandPayload(std::span<const std::uint8_t> a_Paylo
            ReadString(a_Payload, Offset, MaxBrandNameLength, Brand) && (Offset == a_Payload.size());
 }
 
-bool Protocol::HandleConfiguration() {
+bool Connection::HandleConfiguration() {
     if (m_ConfigurationData == nullptr || !PacketWriter::Send(m_Socket, m_ConfigurationData->GetFeatureFlagsPacket()) ||
         !PacketWriter::Send(m_Socket, m_ConfigurationData->GetSelectKnownPacksPacket())) {
         return false;
@@ -271,7 +271,7 @@ bool Protocol::HandleConfiguration() {
     return Ack && (Ack->Id == ServerboundFinishConfiguration) && Ack->Payload.empty();
 }
 
-void Protocol::Handle() {
+void Connection::Handle() {
     timeval Timeout{5, 0};
     if ((setsockopt(m_Socket, SOL_SOCKET, SO_RCVTIMEO, &Timeout, sizeof(Timeout)) < 0) ||
         (setsockopt(m_Socket, SOL_SOCKET, SO_SNDTIMEO, &Timeout, sizeof(Timeout)) < 0)) {

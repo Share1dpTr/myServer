@@ -14,7 +14,7 @@
             N 字节   数据包载荷
 
 数据包载荷包含 VarInt 编码的数据包 ID，不包含外层 TCP/Minecraft 帧长度前缀。
-当载荷被完整重建后，服务器可以直接使用 Protocol::SendPacket 挂载这些字节，
+当载荷被完整重建后，服务器可以直接使用 PacketWriter::Send 挂载这些字节，
 而无须在发送时再次解析或重新编码。
 
 数据包记录按 Configuration 阶段的服务器发送顺序保存：

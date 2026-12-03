@@ -4,9 +4,9 @@
 
 #include "Server.h"
 
-#include "ConfigurationData.h"
+#include "Session/ConfigurationData.h"
 #include "Game/PlayerRegistry.h"
-#include "Protocol.h"
+#include "Session/Connection.h"
 #include "World/World.h"
 
 #include <arpa/inet.h>
@@ -129,7 +129,7 @@ int Server::Run() {
     if (!StartListening()) { return 1; }
 
     const auto Players = std::make_shared<PlayerRegistry>();
-    std::cout << Protocol::VersionName << " listening on port " << m_Port << '\n';
+    std::cout << Connection::VersionName << " listening on port " << m_Port << '\n';
     while (true) {
         const int ClientSocket = accept(m_Listener, nullptr, nullptr);
         if (ClientSocket < 0) {
@@ -141,8 +141,8 @@ int Server::Run() {
 
         try {
             std::thread([ClientSocket, StatusIcon = m_StatusIcon, Configuration, SharedWorld, Players]() mutable {
-                Protocol protocol(ClientSocket, std::move(StatusIcon), Configuration, SharedWorld, Players);
-                protocol.Handle();
+                Connection Client(ClientSocket, std::move(StatusIcon), Configuration, SharedWorld, Players);
+                Client.Handle();
             }).detach();
         } catch (const std::system_error& Error) {
             std::cerr << "Could not start client thread: " << Error.what() << '\n';

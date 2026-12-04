@@ -1,11 +1,11 @@
 #include "Connection.h"
 
-#include "ConfigurationData.h"
 #include "../Game/PlayerRegistry.h"
 #include "../Protocol/PacketDecoding.h"
 #include "../Protocol/PacketEncoding.h"
 #include "../Protocol/PacketReader.h"
 #include "../Protocol/PacketWriter.h"
+#include "ConfigurationData.h"
 #include "PlaySession.h"
 
 #include <algorithm>
@@ -65,15 +65,17 @@ bool IsValidUsername(std::string_view a_Username) {
 }  // namespace
 
 Connection::Connection(int                                      a_Socket,
-                   std::string                              a_StatusIcon,
-                   std::shared_ptr<const ConfigurationData> a_ConfigurationData,
-                   std::shared_ptr<World>                   a_World,
-                   std::shared_ptr<PlayerRegistry>          a_Players)
+                       std::string                              a_StatusIcon,
+                       std::shared_ptr<const ConfigurationData> a_ConfigurationData,
+                       std::shared_ptr<World>                   a_World,
+                       std::shared_ptr<PlayerRegistry>          a_Players,
+                       std::shared_ptr<GameLoop>                a_Game)
     : m_Socket(a_Socket),
       m_StatusIcon(std::move(a_StatusIcon)),
       m_ConfigurationData(std::move(a_ConfigurationData)),
       m_World(std::move(a_World)),
-      m_Players(std::move(a_Players)) {}
+      m_Players(std::move(a_Players)),
+      m_Game(std::move(a_Game)) {}
 
 Connection::~Connection() {
     if (m_Socket >= 0) { close(m_Socket); }
@@ -104,10 +106,12 @@ std::optional<Connection::HandshakeInfo> Connection::ParseHandshake(std::span<co
 }
 
 bool Connection::SendStatusResponse() {
-    const auto Online = m_Players->OnlineCount();
+    const auto        Online   = m_Players->OnlineCount();
     const std::string Response = "{\"version\":{\"name\":\"" + std::string(VersionName) + "\",\"protocol\":" + std::to_string(ProtocolVersion) +
-        "},\"players\":{\"max\":20,\"online\":" + std::to_string(Online) + "},\"description\":{\"text\":\"A minimal Minecraft status server\"},"
-        "\"favicon\":\"data:image/png;base64," + m_StatusIcon + "\"}";
+                                 "},\"players\":{\"max\":20,\"online\":" + std::to_string(Online) +
+                                 "},\"description\":{\"text\":\"A minimal Minecraft status server\"},"
+                                 "\"favicon\":\"data:image/png;base64," +
+                                 m_StatusIcon + "\"}";
 
     std::vector<std::uint8_t> Payload;
     Payload.reserve(Response.size() + 6);
@@ -296,6 +300,6 @@ void Connection::Handle() {
     PlayerProfile Profile{};
     if (!HandleLogin(Profile)) { return; }
     if (!HandleConfiguration()) { return; }
-    PlaySession Session(m_Socket, *m_World, *m_Players, std::move(Profile));
+    PlaySession Session(m_Socket, *m_World, *m_Players, *m_Game, std::move(Profile));
     Session.Run();
 }

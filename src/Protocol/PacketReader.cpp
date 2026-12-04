@@ -3,10 +3,6 @@
 #include <sys/socket.h>
 #include <cerrno>
 
-namespace {
-constexpr std::uint32_t MaxPacketSize = 1024 * 1024;
-}
-
 PacketReader::Result PacketReader::Read(int a_Socket, int a_Flags) {
     // 长度前缀逐字节读取，包体读取量限制在当前包的剩余长度内。
 

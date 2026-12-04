@@ -7,6 +7,7 @@ add_executable(myServer
 	src/main.cpp
 	src/Session/ConfigurationData.cpp
 	src/Game/BlockInteraction.cpp
+	src/Game/GameLoop.cpp
 	src/Game/PlayerRegistry.cpp
 	src/Session/Connection.cpp
 	src/Session/ChunkBatchScheduler.cpp

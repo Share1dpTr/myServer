@@ -12,6 +12,8 @@
  */
 class PacketReader {
    public:
+    static constexpr std::uint32_t MaxPacketSize = 1024 * 1024;
+
     struct PacketView {
         std::uint32_t                 Id;
         std::span<const std::uint8_t> Payload;

@@ -9,19 +9,21 @@
 
 class ConfigurationData;
 class PlayerRegistry;
+class GameLoop;
 struct PlayerProfile;
 class World;
 
 class Connection {
    public:
     static constexpr std::uint32_t ProtocolVersion = 774;
-    static constexpr char VersionName[] = "Minecraft 1.21.11";
+    static constexpr char          VersionName[]   = "Minecraft 1.21.11";
 
     Connection(int                                      a_Socket,
-             std::string                              a_StatusIcon,
-             std::shared_ptr<const ConfigurationData> a_ConfigurationData,
-             std::shared_ptr<World>                   a_World,
-             std::shared_ptr<PlayerRegistry>          a_Players);
+               std::string                              a_StatusIcon,
+               std::shared_ptr<const ConfigurationData> a_ConfigurationData,
+               std::shared_ptr<World>                   a_World,
+               std::shared_ptr<PlayerRegistry>          a_Players,
+               std::shared_ptr<GameLoop>                a_Game);
     ~Connection();
 
     Connection(const Connection&)            = delete;
@@ -66,4 +68,5 @@ class Connection {
     std::shared_ptr<const ConfigurationData> m_ConfigurationData;
     std::shared_ptr<World>                   m_World;
     std::shared_ptr<PlayerRegistry>          m_Players;
+    std::shared_ptr<GameLoop>                m_Game;
 };

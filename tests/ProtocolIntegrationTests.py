@@ -947,6 +947,27 @@ class ProtocolIntegrationTests(unittest.TestCase):
             with self.assertRaises(socket.timeout):
                 observer.recv(1, socket.MSG_PEEK)
 
+            # Submit more commands than the deferred queue holds, without waiting for individual ACKs.
+            # Each placement succeeds because the preceding break has already cleared the same block.
+            burst = bytearray()
+            clicked, target = red, top
+            place = (
+                b"\x3f\x00" + pack_block_position(*clicked) + b"\x01"
+                + struct.pack(">fffBB", 0.5, 0.5, 0.5, 0, 0)
+            )
+            destroy = b"\x28\x00" + pack_block_position(*target) + b"\x01"
+            for sequence in range(100, 420, 2):
+                burst += frame(place + encode_varint(sequence))
+                burst += frame(destroy + encode_varint(sequence + 1))
+            observer.settimeout(5)
+            observer.sendall(burst)
+            for sequence in range(100, 420, 2):
+                self.assertEqual(read_packet(observer), block_update(clicked, 14842))
+                self.assertEqual(read_packet(observer), block_update(target, 14842))
+                self.assertEqual(read_packet(observer), b"\x04" + encode_varint(sequence))
+                self.assertEqual(read_packet(observer), block_update(target, 0))
+                self.assertEqual(read_packet(observer), b"\x04" + encode_varint(sequence + 1))
+
     def test_players_spawn_move_and_despawn_in_each_others_view(self):
         def enter_world(connection, name, player_uuid):
             self._enter_play(connection, name, player_uuid)

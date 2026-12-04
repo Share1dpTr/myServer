@@ -1,0 +1,135 @@
+#include "GameLoop.h"
+
+#include "../World/BlockUpdateSubscription.h"
+#include "../World/FlatWorld.h"
+#include "../World/World.h"
+#include "BlockInteraction.h"
+
+#include <chrono>
+#include <type_traits>
+#include <utility>
+
+namespace {
+using Clock                         = std::chrono::steady_clock;
+constexpr auto        TickInterval  = std::chrono::milliseconds(50);
+constexpr std::size_t MaxQueuedJobs = 4096;
+}  // namespace
+
+GameLoop::GameLoop(std::shared_ptr<World> a_World, std::shared_ptr<PlayerRegistry> a_Players)
+    : m_World(std::move(a_World)), m_Players(std::move(a_Players)), m_Thread([this](std::stop_token Stop) { Run(Stop); }) {}
+
+PlayerPose GameLoop::SpawnPose() {
+    return {FlatWorld::SpawnX + 0.5, FlatWorld::SpawnY, FlatWorld::SpawnZ + 0.5};
+}
+
+bool GameLoop::Enqueue(std::function<void()> a_Job, bool a_Cleanup) {
+    {
+        const std::lock_guard Lock(m_Mutex);
+        if (!a_Cleanup && m_Jobs.size() >= MaxQueuedJobs) { return false; }
+        m_Jobs.push_back(std::move(a_Job));
+    }
+    m_JobAvailable.notify_one();
+    return true;
+}
+
+// 玩家加入时创建ID
+std::optional<std::int32_t> GameLoop::Join(PlayerProfile a_Profile) {
+    auto Job    = std::make_shared<std::packaged_task<std::optional<std::int32_t>()>>([this, Profile = std::move(a_Profile)]() mutable {
+        const auto Id = m_Players->Register(std::move(Profile));
+        if (Id != std::nullopt) { m_State.emplace(*Id, Player{SpawnPose(), {}}); }
+        return Id;
+    });
+    auto Result = Job->get_future();
+    if (!Enqueue([Job] { (*Job)(); })) { return std::nullopt; }
+    return Result.get();
+}
+
+void GameLoop::Leave(std::int32_t a_EntityId) {
+    Enqueue(
+        [this, a_EntityId] {
+            m_State.erase(a_EntityId);
+            m_Players->Remove(a_EntityId);
+        },
+        true);
+}
+
+std::future<GameLoop::Result> GameLoop::Submit(std::int32_t a_EntityId, Command a_Command, std::function<void()> a_Wakeup) {
+    auto Job =
+        std::make_shared<std::packaged_task<Result()>>([this, a_EntityId, Command = std::move(a_Command)] { return Execute(a_EntityId, Command); });
+    auto Result = Job->get_future();
+    if (!Enqueue([Job, Wakeup = std::move(a_Wakeup)] {
+            (*Job)();
+            Wakeup();
+        })) {
+        return {};
+    }
+    return Result;
+}
+
+void GameLoop::Run(std::stop_token a_Stop) {
+    auto NextTick = Clock::now() + TickInterval;
+    while (!a_Stop.stop_requested()) {
+        const auto Now = Clock::now();
+        if (Now >= NextTick) { NextTick += ((Now - NextTick) / TickInterval + 1) * TickInterval; }
+
+        std::function<void()> Job;
+        {
+            std::unique_lock Lock(m_Mutex);
+            if (!m_JobAvailable.wait_until(Lock, a_Stop, NextTick, [this] { return !m_Jobs.empty(); }) ||
+                a_Stop.stop_requested()) {
+                continue;
+            }
+            Job = std::move(m_Jobs.front());
+            m_Jobs.pop_front();
+        }
+        // 命令在 tick 之间也能推进，不让同一连接的后续命令固定多等一整刻。
+        Job();
+    }
+}
+
+GameLoop::Result GameLoop::Execute(std::int32_t a_EntityId, const Command& a_Command) {
+    auto&  Player = m_State.at(a_EntityId);
+    Result Output{};
+    std::visit(
+        [&](const auto& Command) {
+            using Type = std::decay_t<decltype(Command)>;
+            if constexpr (std::is_same_v<Type, Ready>) {
+                Player.Ready = true;
+            } else if constexpr (std::is_same_v<Type, Move>) {
+                Player.Pose = Command.Pose;
+                Output.Pose = Player.Pose;
+            } else if constexpr (std::is_same_v<Type, SelectSlot>) {
+                Player.Hotbar.SelectedSlot = Command.Slot;
+            } else if constexpr (std::is_same_v<Type, SetSlot>) {
+                Player.Hotbar.Items[Command.Slot] = Command.Item;
+            } else if constexpr (std::is_same_v<Type, PickBlock>) {
+                const auto Item = BlockInteraction::PickBlockInCreative(*m_World, Player.Pose, Command.Position);
+                if (Item.Block == BlockType::Air) { return; }
+                const auto Slot            = Player.Hotbar.SlotForPick(Item);
+                Output.Picked              = SlotChange{Slot, Item, Player.Hotbar.Items[Slot] != Item};
+                Player.Hotbar.Items[Slot]  = Item;
+                Player.Hotbar.SelectedSlot = Slot;
+            } else if constexpr (std::is_same_v<Type, BlockAction>) {
+                if (Command.Apply) {
+                    if (Command.Target) {
+                        (void)BlockInteraction::TryPlaceBlockInCreative(*m_World, Player.Pose, Command.Clicked, *Command.Target,
+                                                                        Player.Hotbar.MainHand(), Command.Source.get());
+                    } else {
+                        (void)BlockInteraction::TryBreakBlockInCreative(*m_World, Player.Pose, Command.Clicked, Command.Source.get());
+                    }
+                }
+                const std::array Positions{Command.Clicked, Command.Target.value_or(Command.Clicked)};
+                for (std::size_t Index = 0; Index < Positions.size(); ++Index) {
+                    if (!Command.SendState[Index]) { continue; }
+                    const auto Position = Positions[Index];
+                    if (const auto Block = m_World->GetBlock(Position.X, Position.Y, Position.Z)) {
+                        Output.Blocks[Index] = BlockState{Position, *Block};
+                    }
+                }
+                Output.Sequence = Command.Sequence;
+            }
+        },
+        a_Command);
+    if (Player.Ready) { m_Players->PublishState(a_EntityId, Player.Pose, Player.Hotbar.MainHand()); }
+    return Output;
+}

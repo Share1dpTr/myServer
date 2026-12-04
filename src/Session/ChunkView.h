@@ -50,15 +50,22 @@ class ChunkView {
     [[nodiscard]] std::span<const ChunkCoordinates> DueBatch(Clock::time_point a_Now) const;
 
     /**
-     * @brief 将本批区块从待发队列转入有序输出视野；后续卸载和实体包排在本批之后。
-     * @pre a_Chunks 是此次选中的非空 DueBatch 视图，且仍然有效。
+     * @brief 将待发送区块移动到已发送区块
+     * @param[in] a_Chunks 本批选中的区块，按发送顺序排列。
+     * @param[in] a_StartedAt 本批开始时的单调时钟时间，用于计算下一批最早可发送的时间。
      */
     void BeginBatch(std::span<const ChunkCoordinates> a_Chunks, Clock::time_point a_StartedAt);
+
+    /**
+     * @brief 结束当前批次的发送，开始等待客户端确认。
+     * @param[in] a_FinishedAt 批次结束帧完整写入套接字时的单调时钟时间，用于计算下一批超时时间。
+     * @note 结束帧仅入队时不要调用；收到本批确认前不会调度下一批。
+     */
     void FinishBatch(Clock::time_point a_FinishedAt);
 
    private:
     std::optional<ChunkCoordinates>                            m_Center;
     std::vector<ChunkCoordinates>                              m_SentChunks;  // 已发送区块
-    std::unordered_set<ChunkCoordinates, ChunkCoordinatesHash> m_SentInView;
-    ChunkBatchScheduler                                        m_Batches;
+    std::unordered_set<ChunkCoordinates, ChunkCoordinatesHash> m_SentInView;  // 已发送区块表，便于快速查找
+    ChunkBatchScheduler                                        m_Batches;     // 区块调度器，包含待发送队列
 };

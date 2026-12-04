@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../Game/CreativeHotbar.h"
+#include "../Game/GameLoop.h"
 #include "../Game/PlayerRegistry.h"
 #include "../World/BlockPosition.h"
 #include "ChunkView.h"
@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <span>
@@ -21,7 +22,7 @@ class BlockUpdateSubscription;
 // 一次 Play 会话。调用方在会话存活期间持有套接字、世界和玩家注册表。
 class PlaySession {
    public:
-    PlaySession(int a_Socket, World& a_World, PlayerRegistry& a_Players, PlayerProfile a_Profile);
+    PlaySession(int a_Socket, World& a_World, PlayerRegistry& a_Players, GameLoop& a_Game, PlayerProfile a_Profile);
     ~PlaySession();
 
     PlaySession(const PlaySession&)            = delete;
@@ -30,7 +31,7 @@ class PlaySession {
     void Run();
 
    private:
-    class BlockUpdateSignal;
+    class PlayWakeup;
 
     // 有待确认 ID 时，Deadline 是响应截止时间；否则是下次发送时间。
     struct KeepAliveState {
@@ -87,10 +88,16 @@ class PlaySession {
      *
      */
     bool SendPendingBlockUpdates();
-    void PublishPlayerState();
     bool IsPlayerReady() const;
     bool HasSentBlockChunk(BlockPosition a_Position) const;
-    bool SendCurrentBlockState(BlockPosition a_Position);
+    bool SubmitGameCommand(GameLoop::Command a_Command);
+    bool CompleteGameCommand();
+
+    struct DeferredPacket {
+        std::uint32_t             Id;
+        std::vector<std::uint8_t> Payload;
+    };
+    bool ReceivePlayPacket(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive);
 
     // Play 包处理函数返回 false 时结束连接。
 
@@ -101,48 +108,10 @@ class PlaySession {
     bool HandlePlayerAction(std::span<const std::uint8_t> a_Payload);
     bool HandlePickItemFromBlock(std::span<const std::uint8_t> a_Payload);
 
-    /**
-     * @brief 处理客户端切换快捷栏选中槽位的请求。
-     *
-     * 解码并校验槽位编号，成功后更新 `m_Hotbar.SelectedSlot`。
-     * 槽位必须位于 `[0, CreativeHotbar::SlotCount)` 范围内。
-     *
-     * @param a_Payload 数据包 ID 之后的载荷。
-     * @return 槽位有效并成功更新时返回 true；载荷格式错误或槽位越界时
-     *         返回 false，调用方应结束当前连接。
-     */
     bool HandleSetCarriedItem(std::span<const std::uint8_t> a_Payload);
-
-    /**
-     * @brief 处理创造模式客户端对物品槽位的设置。
-     *
-     * 数据包包含窗口槽位编号和物品数据。当前仅接受可以直接识别的空物品
-     * 或已支持的普通方块；其他物品占用槽位，但主手按空手展示。只有编号对应快捷栏
-     * 的槽位才会更新 `m_Hotbar.Items`，其他有效槽位会被解析后忽略。
-     *
-     * @param a_Payload 数据包 ID 之后的载荷。
-     * @return 载荷结构有效时返回 true；槽位或物品数据无法完整解析时返回
-     *         false，调用方应结束当前连接。
-     */
     bool HandleSetCreativeSlot(std::span<const std::uint8_t> a_Payload);
-
-    /**
-     * @brief 处理客户端对指定方块表面使用物品的请求，包括创造模式放置。
-     *
-     * 根据被点击方块和表面方向计算放置目标，并在没有待确认传送、使用主手、
-     * 未命中世界边界且相关区块已经发送给客户端时，尝试用当前快捷栏物品
-     * 放置方块。距离、目标为空、支撑方块和玩家碰撞箱等条件由
-     * `BlockInteraction::TryPlaceBlockInCreative` 检查。
-     *
-     * 无论放置是否成功，都会先向客户端发送被点击方块和目标方块的当前
-     * 服务端状态，再确认操作序号，以便客户端结束方块预测。
-     *
-     * @param a_Payload 数据包 ID 之后的载荷。
-     * @return 所有响应数据包成功入队时返回 true；载荷无效或入队失败时
-     *         返回 false，调用方应结束当前连接。
-     */
     bool HandleUseItemOn(std::span<const std::uint8_t> a_Payload);
-    bool DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive);
+    bool DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload);
 
     bool CheckPlayReadDeadlines(std::chrono::steady_clock::time_point a_Now, std::chrono::steady_clock::time_point a_PacketDeadline) const;
 
@@ -155,15 +124,20 @@ class PlaySession {
     int                                      m_Socket;
     World&                                   m_World;
     PlayerRegistry&                          m_Players;
+    GameLoop&                                m_Game;
     std::string                              m_Username;
     std::optional<std::int32_t>              m_EntityId;  // 实体ID，每次进游戏都会分配
-    std::shared_ptr<BlockUpdateSignal>       m_BlockUpdateSignal;
-    std::unique_ptr<BlockUpdateSubscription> m_BlockUpdates;  // 订阅者,对`m_World`订阅更新，存有待更新的方块事件
+    std::shared_ptr<PlayWakeup>              m_Wakeup;
+    std::shared_ptr<BlockUpdateSubscription> m_BlockUpdates;  // 订阅者,对`m_World`订阅更新，存有待更新的方块事件
     bool                                     m_PlayerLoaded = false;
-    PlayerPose                               m_Pose;
+    PlayerPose                               m_Pose;               // 最近的游戏线程结果，用于解码部分移动包。
     std::optional<std::uint32_t>             m_PendingTeleportId;  // 等待客户端确认的传送 ID。
     ChunkView                                m_View;               // 已发送区块和待发批次
-    CreativeHotbar                           m_Hotbar;             // 快捷栏及选中的槽位
+
+    std::future<GameLoop::Result> m_GameResult;  // 当前连接领取游戏命令结果的凭证
+    bool                          m_ChangingView = false;
+    std::deque<DeferredPacket>    m_DeferredPackets;  // 每个连接自己的入站暂存队列
+    std::size_t                   m_DeferredBytes = 0;
 
     PlayOutbox                            m_Outbox;             // 普通 Play 包的待发队列，心跳、方块更新、玩家实体更新、区块卸载等包都进这里。
     PlayOutbox                            m_ChunkOutbox;        // 当前区块批次的待发队列。单独使用这个队列，是为了让普通包不插进批次中间。

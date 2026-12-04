@@ -6,6 +6,7 @@
 
 #include "Session/ConfigurationData.h"
 #include "Game/PlayerRegistry.h"
+#include "Game/GameLoop.h"
 #include "Session/Connection.h"
 #include "World/World.h"
 
@@ -129,6 +130,7 @@ int Server::Run() {
     if (!StartListening()) { return 1; }
 
     const auto Players = std::make_shared<PlayerRegistry>();
+    const auto Game = std::make_shared<GameLoop>(SharedWorld, Players);
     std::cout << Connection::VersionName << " listening on port " << m_Port << '\n';
     while (true) {
         const int ClientSocket = accept(m_Listener, nullptr, nullptr);
@@ -140,8 +142,8 @@ int Server::Run() {
         }
 
         try {
-            std::thread([ClientSocket, StatusIcon = m_StatusIcon, Configuration, SharedWorld, Players]() mutable {
-                Connection Client(ClientSocket, std::move(StatusIcon), Configuration, SharedWorld, Players);
+            std::thread([ClientSocket, StatusIcon = m_StatusIcon, Configuration, SharedWorld, Players, Game]() mutable {
+                Connection Client(ClientSocket, std::move(StatusIcon), Configuration, SharedWorld, Players, Game);
                 Client.Handle();
             }).detach();
         } catch (const std::system_error& Error) {

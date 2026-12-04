@@ -16,7 +16,9 @@ add_executable(myServer
 	src/Protocol/PacketReader.cpp
 	src/Protocol/PacketWriter.cpp
 	src/Protocol/PlayPacketEncoder.cpp
+	src/Session/PlayOutbox.cpp
 	src/Session/PlaySession.cpp
+	src/Session/PlayerReplication.cpp
 	src/Protocol/PlayerActionDecoder.cpp
 	src/Protocol/PlayerEntityEncoder.cpp
 	src/Protocol/PlayerMovementDecoder.cpp
@@ -66,6 +68,15 @@ if(BUILD_TESTING)
 	target_compile_features(ChunkDataSerializerTests PRIVATE cxx_std_20)
 	target_include_directories(ChunkDataSerializerTests PRIVATE src)
 	add_test(NAME ChunkDataSerializerTests COMMAND ChunkDataSerializerTests)
+	add_executable(PlayOutputTests
+		tests/PlayOutputTests.cpp
+		src/Protocol/PacketWriter.cpp
+		src/Session/ChunkBatchScheduler.cpp
+		src/Session/PlayOutbox.cpp
+	)
+	target_compile_features(PlayOutputTests PRIVATE cxx_std_20)
+	target_include_directories(PlayOutputTests PRIVATE src)
+	add_test(NAME PlayOutputTests COMMAND PlayOutputTests)
 	add_test(
 		NAME ProtocolIntegrationTests
 		COMMAND

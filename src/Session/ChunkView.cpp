@@ -63,8 +63,12 @@ std::span<const ChunkCoordinates> ChunkView::DueBatch(Clock::time_point a_Now) c
     return m_Batches.DueBatch(a_Now);
 }
 
-void ChunkView::MarkBatchSent(std::span<const ChunkCoordinates> a_Chunks, Clock::time_point a_StartedAt, Clock::time_point a_FinishedAt) {
+void ChunkView::BeginBatch(std::span<const ChunkCoordinates> a_Chunks, Clock::time_point a_StartedAt) {
     m_SentChunks.insert(m_SentChunks.end(), a_Chunks.begin(), a_Chunks.end());
     m_SentInView.insert(a_Chunks.begin(), a_Chunks.end());
-    m_Batches.MarkBatchSent(a_Chunks.size(), a_StartedAt, a_FinishedAt);
+    m_Batches.BeginBatch(a_Chunks.size(), a_StartedAt);
+}
+
+void ChunkView::FinishBatch(Clock::time_point a_FinishedAt) {
+    m_Batches.FinishBatch(a_FinishedAt);
 }

@@ -34,10 +34,15 @@ bool SendExact(int a_Socket, const std::uint8_t* a_Data, std::size_t a_Size) {
 
 }  // namespace
 
-bool PacketWriter::Send(int a_Socket, std::span<const std::uint8_t> a_Payload) {
+std::vector<std::uint8_t> PacketWriter::Frame(std::span<const std::uint8_t> a_Payload) {
     std::vector<std::uint8_t> Packet;
     Packet.reserve(a_Payload.size() + 5);
     PacketEncoding::AppendVarInt(Packet, static_cast<std::uint32_t>(a_Payload.size()));
     Packet.insert(Packet.end(), a_Payload.begin(), a_Payload.end());
+    return Packet;
+}
+
+bool PacketWriter::Send(int a_Socket, std::span<const std::uint8_t> a_Payload) {
+    const auto Packet = Frame(a_Payload);
     return SendExact(a_Socket, Packet.data(), Packet.size());
 }

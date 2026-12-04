@@ -1,18 +1,16 @@
 #include "PlaySession.h"
 
 #include "../Game/BlockInteraction.h"
-#include "../World/BlockUpdateSubscription.h"
-#include "../World/FlatWorld.h"
-#include "../World/World.h"
 #include "../Protocol/ChunkDataSerializer.h"
 #include "../Protocol/CreativeInventoryDecoder.h"
 #include "../Protocol/PacketDecoding.h"
 #include "../Protocol/PacketReader.h"
-#include "../Protocol/PacketWriter.h"
 #include "../Protocol/PlayPacketEncoder.h"
 #include "../Protocol/PlayerActionDecoder.h"
-#include "../Protocol/PlayerEntityEncoder.h"
 #include "../Protocol/PlayerMovementDecoder.h"
+#include "../World/BlockUpdateSubscription.h"
+#include "../World/FlatWorld.h"
+#include "../World/World.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -38,11 +36,12 @@ constexpr std::uint32_t ServerboundPlayerLoaded       = 0x2b;
 
 constexpr std::uint32_t InitialTeleportId = 1;
 
-using Clock                             = std::chrono::steady_clock;
-constexpr auto KeepAliveInterval        = std::chrono::seconds(15);
-constexpr auto KeepAliveResponseTimeout = std::chrono::seconds(30);
-constexpr auto PlayPacketReadTimeout    = std::chrono::seconds(5);
-constexpr auto PlayerSyncInterval       = std::chrono::milliseconds(50);
+using Clock                                    = std::chrono::steady_clock;
+constexpr auto        KeepAliveInterval        = std::chrono::seconds(15);
+constexpr auto        KeepAliveResponseTimeout = std::chrono::seconds(30);
+constexpr auto        PlayPacketReadTimeout    = std::chrono::seconds(5);
+constexpr auto        PlayerSyncInterval       = std::chrono::milliseconds(50);
+constexpr std::size_t ChunksPerLoop            = 8;
 
 }  // namespace
 
@@ -92,27 +91,30 @@ bool PlaySession::CheckPlayReadDeadlines(Clock::time_point a_Now, Clock::time_po
     return true;
 }
 
-// 检测心跳并向客户端发送区块
-PlaySession::PlayTaskResult PlaySession::RunDuePlayTask(Clock::time_point a_Now, KeepAliveState& a_KeepAlive) {
+bool PlaySession::QueueDuePlayPackets(Clock::time_point a_Now, KeepAliveState& a_KeepAlive) {
     if (a_Now >= a_KeepAlive.Deadline) {
-        if (a_KeepAlive.PendingId) { return PlayTaskResult::Failed; }
-        // 尚未发送过包时候PendingId == std::nullopt, Deadline == max()
+        if (a_KeepAlive.PendingId) { return false; }
 
         const auto Id = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(a_Now.time_since_epoch()).count());
-
-        if (!PacketWriter::Send(m_Socket, Protocol774::BuildKeepAlivePayload(Id))) { return PlayTaskResult::Failed; }
-        a_KeepAlive.PendingId = Id;
-        a_KeepAlive.Deadline  = Clock::now() + KeepAliveResponseTimeout;
-        return PlayTaskResult::Sent;
+        if (!m_Outbox.Enqueue(Protocol774::BuildKeepAlivePayload(Id), [&a_KeepAlive, Id] {
+                a_KeepAlive.PendingId = Id;
+                a_KeepAlive.Deadline  = Clock::now() + KeepAliveResponseTimeout;
+            })) {
+            return false;
+        }
+        // 已入队但尚未写出；此时只受出站写入期限约束。
+        a_KeepAlive.Deadline = Clock::time_point::max();
     }
 
-    if (a_Now >= m_View.NextBatchTime()) { return SendChunkBatch(a_Now) ? PlayTaskResult::Sent : PlayTaskResult::Failed; }
-    return PlayTaskResult::Idle;  // Do nothing
+    if (!m_ChunkBatch && m_Outbox.Empty() && a_Now >= m_View.NextBatchTime()) { return BeginChunkBatch(a_Now); }
+    return true;
 }
 
 Clock::time_point PlaySession::NextPlayWakeTime(Clock::time_point a_PacketDeadline, const KeepAliveState& a_KeepAlive) const {
     const auto PlayerSync = IsPlayerReady() ? m_NextPlayerSync : Clock::time_point::max();
-    return std::min({a_PacketDeadline, a_KeepAlive.Deadline, m_View.NextBatchTime(), m_View.AcknowledgmentDeadline(), PlayerSync});
+    const auto NextBatch  = !m_ChunkBatch && m_Outbox.Empty() ? m_View.NextBatchTime() : Clock::time_point::max();
+    return std::min({a_PacketDeadline, a_KeepAlive.Deadline, NextBatch, m_View.AcknowledgmentDeadline(), PlayerSync, m_Outbox.Deadline(),
+                     m_ChunkOutbox.Deadline()});
 }
 
 void PlaySession::Run() {
@@ -133,39 +135,65 @@ bool PlaySession::SendPlayInitialization() {
     m_Pose              = {FlatWorld::SpawnX + 0.5, FlatWorld::SpawnY, FlatWorld::SpawnZ + 0.5};
     m_PendingTeleportId = InitialTeleportId;
 
-    return PacketWriter::Send(m_Socket, Protocol774::BuildPlayLoginPayload(*m_EntityId, static_cast<std::uint32_t>(ChunkView::ViewDistance))) &&
-           PacketWriter::Send(m_Socket, Protocol774::BuildCreativeAbilitiesPayload()) &&
-           PacketWriter::Send(m_Socket, Protocol774::BuildPlayerPositionPayload(*m_PendingTeleportId, m_Pose.X, m_Pose.Y, m_Pose.Z)) &&
-           PacketWriter::Send(m_Socket, Protocol774::BuildSpawnPositionPayload(FlatWorld::SpawnX, FlatWorld::SpawnY, FlatWorld::SpawnZ)) &&
-           PacketWriter::Send(m_Socket, Protocol774::BuildStartWaitingForLevelChunksPayload());
+    return m_Outbox.Enqueue(Protocol774::BuildPlayLoginPayload(*m_EntityId, static_cast<std::uint32_t>(ChunkView::ViewDistance))) &&
+           m_Outbox.Enqueue(Protocol774::BuildCreativeAbilitiesPayload()) &&
+           m_Outbox.Enqueue(Protocol774::BuildPlayerPositionPayload(*m_PendingTeleportId, m_Pose.X, m_Pose.Y, m_Pose.Z)) &&
+           m_Outbox.Enqueue(Protocol774::BuildSpawnPositionPayload(FlatWorld::SpawnX, FlatWorld::SpawnY, FlatWorld::SpawnZ)) &&
+           m_Outbox.Enqueue(Protocol774::BuildStartWaitingForLevelChunksPayload());
 }
 
 bool PlaySession::UpdateChunkView(ChunkCoordinates a_Center) {
-    if (!PacketWriter::Send(m_Socket, Protocol774::BuildViewPositionPayload(a_Center.X, a_Center.Z))) { return false; }
+    if (!m_Outbox.Enqueue(Protocol774::BuildViewPositionPayload(a_Center.X, a_Center.Z))) { return false; }
 
     const auto UnloadedChunks = m_View.MoveCenter(a_Center);
     m_BlockUpdates->ForgetChunks(UnloadedChunks);
-    if (!UnloadedChunks.empty()) { m_SeenPlayerRevision.reset(); }  // 当视区移动导致区块被卸载时，强制下一轮重新计算“当前客户端应该看到哪些玩家”。
+
+    // 当视区移动导致区块被卸载时，强制下一轮重新计算“当前客户端应该看到哪些玩家”
+    if (!UnloadedChunks.empty()) { m_PlayerReplication.InvalidateVisibility(); }
     for (const auto& Chunk : UnloadedChunks) {
-        if (!PacketWriter::Send(m_Socket, Protocol774::BuildUnloadChunkPayload(Chunk.X, Chunk.Z))) { return false; }
+        if (!m_Outbox.Enqueue(Protocol774::BuildUnloadChunkPayload(Chunk.X, Chunk.Z))) { return false; }
     }
     return true;
 }
 
-bool PlaySession::SendChunkBatch(Clock::time_point a_StartedAt) {
+// 构造一批新的可发送区块队列
+bool PlaySession::BeginChunkBatch(Clock::time_point a_StartedAt) {
     const auto Chunks = m_View.DueBatch(a_StartedAt);
     if (Chunks.empty()) { return true; }
-    if (!PacketWriter::Send(m_Socket, Protocol774::BuildChunkBatchStartPayload())) { return false; }
+    if (!m_ChunkOutbox.Enqueue(Protocol774::BuildChunkBatchStartPayload())) { return false; }
 
-    for (const auto& Coordinates : Chunks) {
-        const auto Chunk = m_World.GetChunkSnapshot(Coordinates, m_BlockUpdates.get());
-        if (!PacketWriter::Send(m_Socket, Protocol774::SerializeChunk(Chunk))) { return false; }
-    }
-    if (!PacketWriter::Send(m_Socket, Protocol774::BuildChunkBatchFinishedPayload(static_cast<std::uint32_t>(Chunks.size())))) { return false; }
-
-    m_View.MarkBatchSent(Chunks, a_StartedAt, Clock::now());
-    m_SeenPlayerRevision.reset();
+    m_ChunkBatch.emplace();
+    m_ChunkBatch->Chunks.assign(Chunks.begin(), Chunks.end());
+    m_View.BeginBatch(Chunks, a_StartedAt);
     return true;
+}
+
+// 把当前区块批次的下一小段准备好，放进区块发送队列
+bool PlaySession::QueueChunkBatchSlice() {
+    auto&      Batch = *m_ChunkBatch;
+    const auto End   = std::min(Batch.NextToQueue + ChunksPerLoop, Batch.Chunks.size());
+    while (Batch.NextToQueue < End) {
+        const auto Coordinates = Batch.Chunks[Batch.NextToQueue];
+        const auto Chunk       = m_World.GetChunkSnapshot(Coordinates, m_View.HasSentChunk(Coordinates) ? m_BlockUpdates.get() : nullptr);
+
+        if (!m_ChunkOutbox.Enqueue(Protocol774::SerializeChunk(Chunk), [this] { ++m_ChunkBatch->Written; })) { return false; }
+        ++Batch.NextToQueue;
+    }
+    if (Batch.NextToQueue < Batch.Chunks.size()) { return true; }  // 批次未填满
+
+    return m_ChunkOutbox.Enqueue(Protocol774::BuildChunkBatchFinishedPayload(static_cast<std::uint32_t>(Batch.Chunks.size())), [this] {
+        m_View.FinishBatch(Clock::now());
+        m_ChunkBatch.reset();
+        m_PlayerReplication.InvalidateVisibility();
+    });
+}
+
+// 决定 Play 循环这一轮要往 socket 发送哪个队列：普通包，还是当前区块批次。
+bool PlaySession::FlushPlayOutput() {
+    if (Clock::now() >= m_Outbox.Deadline()) { return false; }
+    if (m_ChunkBatch == std::nullopt) { return m_Outbox.Flush(m_Socket); }  // 没有待发送区块时更新普通包(玩家位置等)
+    if (m_ChunkOutbox.Empty() && !QueueChunkBatchSlice()) { return false; }
+    return m_ChunkOutbox.Flush(m_Socket);
 }
 
 bool PlaySession::HandleTeleportConfirm(std::span<const std::uint8_t> a_Payload) {
@@ -232,7 +260,7 @@ bool PlaySession::HandlePlayerAction(std::span<const std::uint8_t> a_Payload) {
         (void)BlockInteraction::TryBreakBlockInCreative(m_World, m_Pose, Position, m_BlockUpdates.get());
     }
 
-    return SendCurrentBlockState(Position) && PacketWriter::Send(m_Socket, Protocol774::BuildBlockChangedAckPayload(Action->Sequence));
+    return SendCurrentBlockState(Position) && m_Outbox.Enqueue(Protocol774::BuildBlockChangedAckPayload(Action->Sequence));
 }
 
 bool PlaySession::HandlePickItemFromBlock(std::span<const std::uint8_t> a_Payload) {
@@ -244,10 +272,10 @@ bool PlaySession::HandlePickItemFromBlock(std::span<const std::uint8_t> a_Payloa
 
     const auto Slot = m_Hotbar.SlotForPick(Item);
     if (m_Hotbar.Items[Slot] != Item) {  // 选中槽位为空
-        if (!PacketWriter::Send(m_Socket, Protocol774::BuildInventorySlotPayload(Slot, Item.Block))) { return false; }
+        if (!m_Outbox.Enqueue(Protocol774::BuildInventorySlotPayload(Slot, Item.Block))) { return false; }
         m_Hotbar.Items[Slot] = Item;
     }
-    if (!PacketWriter::Send(m_Socket, Protocol774::BuildSelectedSlotPayload(Slot))) { return false; }  // 切换到选中槽位
+    if (!m_Outbox.Enqueue(Protocol774::BuildSelectedSlotPayload(Slot))) { return false; }  // 切换到选中槽位
     m_Hotbar.SelectedSlot = Slot;
     PublishPlayerState();
     return true;
@@ -287,11 +315,16 @@ bool PlaySession::HandleUseItemOn(std::span<const std::uint8_t> a_Payload) {
 
     // 先发送点击位置和落点的权威状态，再确认序号，让客户端结束方块预测。
     return SendCurrentBlockState(Clicked) && SendCurrentBlockState(Target) &&
-           PacketWriter::Send(m_Socket, Protocol774::BuildBlockChangedAckPayload(Action->Sequence));
+           m_Outbox.Enqueue(Protocol774::BuildBlockChangedAckPayload(Action->Sequence));
 }
 
 bool PlaySession::HasSentBlockChunk(BlockPosition a_Position) const {
-    return m_View.HasSentChunk({SplitBlockCoordinate(a_Position.X).Chunk, SplitBlockCoordinate(a_Position.Z).Chunk});
+    const ChunkCoordinates Chunk{SplitBlockCoordinate(a_Position.X).Chunk, SplitBlockCoordinate(a_Position.Z).Chunk};
+    if (!m_View.HasSentChunk(Chunk)) { return false; }
+    if (!m_ChunkBatch) { return true; }
+
+    const auto Unwritten = std::span(m_ChunkBatch->Chunks).subspan(m_ChunkBatch->Written);
+    return std::ranges::find(Unwritten, Chunk) == Unwritten.end();
 }
 
 bool PlaySession::SendCurrentBlockState(BlockPosition a_Position) {
@@ -299,7 +332,7 @@ bool PlaySession::SendCurrentBlockState(BlockPosition a_Position) {
     if (!HasSentBlockChunk(a_Position)) { return true; }
 
     const auto State = m_World.GetBlock(a_Position.X, a_Position.Y, a_Position.Z);
-    return State == std::nullopt || PacketWriter::Send(m_Socket, Protocol774::BuildBlockUpdatePayload(a_Position, *State));
+    return State == std::nullopt || m_Outbox.Enqueue(Protocol774::BuildBlockUpdatePayload(a_Position, *State));
 }
 
 bool PlaySession::SendPendingBlockUpdates() {
@@ -313,7 +346,7 @@ bool PlaySession::SendPendingBlockUpdates() {
 
         const auto Position = Update.Position;  // 方块坐标
         const auto State    = m_World.GetBlock(Position.X, Position.Y, Position.Z);
-        if (State && !PacketWriter::Send(m_Socket, Protocol774::BuildBlockUpdatePayload(Position, *State))) { return false; }
+        if (State && !m_Outbox.Enqueue(Protocol774::BuildBlockUpdatePayload(Position, *State))) { return false; }
     }
     return true;
 }
@@ -324,54 +357,6 @@ bool PlaySession::IsPlayerReady() const {
 
 void PlaySession::PublishPlayerState() {
     if (IsPlayerReady()) { m_Players.PublishState(*m_EntityId, m_Pose, m_Hotbar.MainHand()); }
-}
-
-bool PlaySession::SyncVisiblePlayers() {
-    auto Snapshot = m_Players.SnapshotIfChanged(m_SeenPlayerRevision, *m_EntityId);
-    if (Snapshot == std::nullopt) { return true; }  // m_SeenPlayerRevision 未改变，说明没有新的玩家加入或离开视区，直接返回成功。
-    m_SeenPlayerRevision = Snapshot->Revision;
-
-    auto& Players = Snapshot->Players;
-
-    // 移除不在客户端视区的玩家
-    std::erase_if(Players, [this](const auto& a_Player) {
-        const auto& Pose = a_Player.second.Pose;
-        return !m_View.HasSentChunk(ChunkFromPosition(Pose.X, Pose.Z));
-    });
-
-    // 先移除消失的实体，允许同一个 UUID 断线重连后使用新的实体 ID
-    for (const auto& [EntityId, Player] : m_VisiblePlayers) {
-        if (Players.contains(EntityId)) { continue; }
-        if (!PacketWriter::Send(m_Socket, Protocol774::BuildRemovePlayerEntityPayload(EntityId)) ||
-            !PacketWriter::Send(m_Socket, Protocol774::BuildRemovePlayerInfoPayload(Player.Profile.Uuid))) {
-            return false;
-        }
-    }
-
-    // 添加新出现的实体，或更新已存在实体的姿态
-    for (const auto& [EntityId, Player] : Players) {
-        const auto Previous     = m_VisiblePlayers.find(EntityId);
-        const bool NewlyVisible = Previous == m_VisiblePlayers.end();
-        if (NewlyVisible) {
-            // 客户端必须先收到与实体 UUID 对应的玩家资料。
-            if (!PacketWriter::Send(m_Socket, Protocol774::BuildPlayerInfoPayload(Player.Profile)) ||
-                !PacketWriter::Send(m_Socket, Protocol774::BuildSpawnPlayerPayload(EntityId, Player))) {
-                return false;
-            }
-        } else if (Previous->second.Pose != Player.Pose) {
-            if (!PacketWriter::Send(m_Socket, Protocol774::BuildPlayerMovementPayload(EntityId, Player.Pose))) { return false; }
-            if ((Previous->second.Pose.Yaw != Player.Pose.Yaw) &&
-                !PacketWriter::Send(m_Socket, Protocol774::BuildPlayerHeadYawPayload(EntityId, Player.Pose.Yaw))) {
-                return false;
-            }
-        }
-        if (NewlyVisible || Previous->second.MainHand != Player.MainHand) {
-            // 有新玩家加载或者手持物块更新
-            if (!PacketWriter::Send(m_Socket, Protocol774::BuildMainHandEquipmentPayload(EntityId, Player.MainHand))) { return false; }
-        }
-    }
-    m_VisiblePlayers = std::move(Players);
-    return true;
 }
 
 bool PlaySession::DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive) {
@@ -405,15 +390,12 @@ void PlaySession::RunPlayLoop() {
     while (true) {
         if (!CheckPlayReadDeadlines(Clock::now(), PacketDeadline)) { return; }
 
-        const auto TaskResult = RunDuePlayTask(Clock::now(), KeepAlive);
-
-        if (TaskResult == PlayTaskResult::Failed) { return; }
-        if (TaskResult == PlayTaskResult::Sent) { continue; }
+        if (!FlushPlayOutput() || !QueueDuePlayPackets(Clock::now(), KeepAlive)) { return; }
 
         if (!SendPendingBlockUpdates()) { return; }
         if (IsPlayerReady() && Clock::now() >= m_NextPlayerSync) {
             m_NextPlayerSync = Clock::now() + PlayerSyncInterval;
-            if (!SyncVisiblePlayers()) { return; }
+            if (!m_PlayerReplication.Sync(m_Outbox, m_Players, *m_EntityId, m_View)) { return; }
         }
         if (!CheckPlayReadDeadlines(Clock::now(), PacketDeadline)) { return; }
 
@@ -436,15 +418,18 @@ void PlaySession::RunPlayLoop() {
             case PacketReader::Result::WouldBlock: break;
         }
 
+        if (m_ChunkBatch && m_ChunkOutbox.Empty()) { continue; }
+
         const auto WakeTime = NextPlayWakeTime(PacketDeadline, KeepAlive);
-        const auto WaitTime = std::chrono::ceil<std::chrono::milliseconds>(WakeTime - Clock::now());
-        if (WaitTime.count() <= 0) { continue; }
+        const auto Now      = Clock::now();
+        if (WakeTime <= Now) { continue; }
+        const auto Timeout =
+            WakeTime == Clock::time_point::max() ? -1 : static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(WakeTime - Now).count());
 
-        // 等待套接字可读或 BlockUpdate 通知可读，或超时
-        // 方块更新信号可能晚于队列消费到达，这里唤醒后立即消费了
-
-        pollfd     Events[]{{m_Socket, POLLIN, 0}, {m_BlockUpdateSignal->Fd(), POLLIN, 0}};
-        const auto PollResult = poll(Events, 2, static_cast<int>(WaitTime.count()));
+        const bool HasOutput    = m_ChunkBatch ? !m_ChunkOutbox.Empty() : !m_Outbox.Empty();
+        const auto SocketEvents = static_cast<short>(POLLIN | (HasOutput ? POLLOUT : 0));
+        pollfd     Events[]{{m_Socket, SocketEvents, 0}, {m_BlockUpdateSignal->Fd(), POLLIN, 0}};
+        const auto PollResult = poll(Events, 2, Timeout);
         if ((PollResult < 0) && (errno != EINTR)) { return; }
         if ((PollResult > 0) && (((Events[0].revents | Events[1].revents) & (POLLERR | POLLNVAL)) != 0)) { return; }
         if (PollResult > 0 && (Events[1].revents & POLLIN) && !m_BlockUpdateSignal->Consume()) { return; }

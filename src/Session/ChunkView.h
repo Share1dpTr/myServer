@@ -17,6 +17,7 @@ class ChunkView {
     static constexpr std::int32_t ViewDistance = 8;  // 视区在每个水平方向延伸的区块数。
 
     [[nodiscard]] std::optional<ChunkCoordinates> Center() const;
+    // 区块已加入有序输出；写入进度由 Play 会话跟踪。
     [[nodiscard]] bool                            HasSentChunk(ChunkCoordinates a_Chunk) const;
 
     /**
@@ -36,7 +37,7 @@ class ChunkView {
 
     /**
      * @brief 查询下一批最早可以发送的时间。
-     * @return 队列为空或等待确认时返回 Clock::time_point::max()，首批可立即发送时返回 Clock::time_point::min()。
+     * @return 队列为空、批次发送中或等待确认时返回 Clock::time_point::max()，首批可立即发送时返回 Clock::time_point::min()。
      */
     [[nodiscard]] Clock::time_point NextBatchTime() const;
 
@@ -44,15 +45,16 @@ class ChunkView {
      * @brief 按发送预算从待发送区块队列 `m_Batches.m_PendingChunks` 选出可立即发送的区块，当时间 `a_Now` 早于下一次可发送时间时返回空区块
      * @param[in] a_Now 当前单调时钟时间。
      * @return 指向待发送区块的只读视图。
-     * @note 请在替换队列或调用 `MarkBatchSent` 前用完视图。
+     * @note 请在替换队列或调用 `BeginBatch` 前用完视图。
      */
     [[nodiscard]] std::span<const ChunkCoordinates> DueBatch(Clock::time_point a_Now) const;
 
     /**
-     * @brief 批次结束包发送成功后，将本批区块从待发队列转入已发列表。
-     * @pre a_Chunks 是此次成功发送的非空 DueBatch 视图，且仍然有效。
+     * @brief 将本批区块从待发队列转入有序输出视野；后续卸载和实体包排在本批之后。
+     * @pre a_Chunks 是此次选中的非空 DueBatch 视图，且仍然有效。
      */
-    void MarkBatchSent(std::span<const ChunkCoordinates> a_Chunks, Clock::time_point a_StartedAt, Clock::time_point a_FinishedAt);
+    void BeginBatch(std::span<const ChunkCoordinates> a_Chunks, Clock::time_point a_StartedAt);
+    void FinishBatch(Clock::time_point a_FinishedAt);
 
    private:
     std::optional<ChunkCoordinates>                            m_Center;

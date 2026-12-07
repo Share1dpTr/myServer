@@ -3,6 +3,8 @@
 #include "BlockUpdateSubscription.h"
 #include "FlatWorld.h"
 
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <iostream>
 #include <memory>
@@ -10,12 +12,61 @@
 #include <utility>
 #include <vector>
 
+namespace {
+// TODO: 原版客户端是按照重力下落ticks计数逐渐加快的算法，这里暂时先使用简化版本
+constexpr std::uint64_t SandStepTicks = 4;  // 20 TPS 时每格约 200 ms。
+}  // namespace
+
+void World::Tick() {
+    constexpr std::size_t MaxSandChecksPerTick = 32;
+    Wakeups               PendingWakeups;
+    {
+        const std::lock_guard                           Lock(m_Mutex);
+        const auto                                      Tick = m_AgeInTicks.fetch_add(1, std::memory_order_relaxed) + 1;
+        std::array<BlockPosition, MaxSandChecksPerTick> Positions;
+        std::size_t                                     Count = 0;
+        while (Count < Positions.size() && !m_SandChecks.empty() && m_SandChecks.front().DueTick <= Tick) {
+            const auto Position = m_SandChecks.front().Position;
+            Positions[Count++]  = Position;
+            m_SandChecks.pop_front();
+            m_QueuedSandChecks.erase(Position);
+        }
+
+        // 同列从下往上处理，防止刚落到下一格的沙子在本刻再被处理一次。
+        const auto Batch = std::span(Positions).first(Count);
+        std::ranges::sort(Batch);
+        for (const auto Position : Batch) {
+            const auto X     = SplitBlockCoordinate(Position.X);
+            const auto Z     = SplitBlockCoordinate(Position.Z);
+            auto&      Chunk = m_Chunks.at({X.Chunk, Z.Chunk});
+            const auto Below = Position.Y - 1;
+            if (Chunk.GetBlock(X.Local, Position.Y, Z.Local) != BlockType::Sand || Chunk.GetBlock(X.Local, Below, Z.Local) != BlockType::Air) {
+                continue;
+            }
+
+            const std::array Edits{ChunkData::BlockEdit{X.Local, Position.Y, Z.Local, BlockType::Air},
+                                   ChunkData::BlockEdit{X.Local, Below, Z.Local, BlockType::Sand}};
+            if (!CommitBlockEdits(Chunk, Edits, nullptr, PendingWakeups)) { QueueSandCheck(Chunk.m_Coordinates, X.Local, Position.Y, Z.Local); }
+        }
+    }
+    for (const auto& Wakeup : PendingWakeups) { Wakeup->Notify(); }
+}
+
+std::uint64_t World::AgeInTicks() const noexcept {
+    return m_AgeInTicks.load(std::memory_order_relaxed);
+}
+
 ChunkData& World::GetOrGenerateChunk(ChunkCoordinates a_Coordinates) {
     const auto Existing = m_Chunks.find(a_Coordinates);
     if (Existing != m_Chunks.end()) { return Existing->second; }
 
     auto Chunk = FlatWorld::GenerateChunk(a_Coordinates);
-    if (m_Storage != std::nullopt) { m_Storage->Apply(Chunk); }
+    if (m_Storage != std::nullopt) {
+        m_Storage->Apply(Chunk, [&](const ChunkData::BlockEdit& Edit) {
+            // 存档里尚未落稳的沙子，在区块加载后继续下落。
+            if (Edit.Block == BlockType::Sand) { QueueSandCheck(a_Coordinates, Edit.LocalX, Edit.Y, Edit.LocalZ); }
+        });
+    }
     return m_Chunks.emplace(a_Coordinates, std::move(Chunk)).first->second;
 }
 
@@ -70,30 +121,68 @@ bool World::SetBlockImpl(BlockPosition                  a_Position,
         if (Support.GetBlock(SupportX.Local, a_Support->Y, SupportZ.Local) == BlockType::Air) { return false; }
     }
     if (Current == a_Block) { return true; }
+
+    const ChunkData::BlockEdit Edit{X.Local, a_Position.Y, Z.Local, a_Block};
+    Wakeups                    PendingWakeups;
+    if (!CommitBlockEdits(Chunk, std::span(&Edit, 1), a_Source, PendingWakeups)) { return false; }
+    Lock.unlock();
+    for (const auto& Wakeup : PendingWakeups) { Wakeup->Notify(); }
+    return true;
+}
+
+bool World::CommitBlockEdits(ChunkData&                            a_Chunk,
+                             std::span<const ChunkData::BlockEdit> a_Edits,
+                             const BlockUpdateSubscription*        a_Source,
+                             Wakeups&                              a_Wakeups) {
+    const auto Coordinates = a_Chunk.m_Coordinates;
     if (m_Storage) {
         try {
-            m_Storage->SaveBlock(Coordinates, X.Local, a_Position.Y, Z.Local, a_Block);
+            m_Storage->SaveBlocks(Coordinates, a_Edits);
         } catch (const std::system_error& Error) {
             std::cerr << "Could not save chunk (" << Coordinates.X << ", " << Coordinates.Z << "): " << Error.what() << '\n';
             return false;
         }
     }
-    Chunk.SetBlock(X.Local, a_Position.Y, Z.Local, a_Block);
+    // 更新区块方块
+    for (const auto& Edit : a_Edits) { a_Chunk.SetBlock(Edit.LocalX, Edit.Y, Edit.LocalZ, Edit.Block); }
 
-    // 通知所有这个区块的订阅者方块已经修改
     const auto Subscribers = m_BlockUpdateSubscribers.find(Coordinates);
+    for (const auto& Edit : a_Edits) {
+        const auto Above = Edit.Y + 1;
 
-    if (Subscribers == m_BlockUpdateSubscribers.end()) { return true; }
+        // 处理沙子的逻辑是，某一格变成沙子就处理沙子，某一格变成空气就检查上方是不是沙子
+        if (Edit.Block == BlockType::Sand) { QueueSandCheck(Coordinates, Edit.LocalX, Edit.Y, Edit.LocalZ); }
+        if (Edit.Block == BlockType::Air && ChunkData::IsValidY(Above) && a_Chunk.GetBlock(Edit.LocalX, Above, Edit.LocalZ) == BlockType::Sand) {
+            QueueSandCheck(Coordinates, Edit.LocalX, Above, Edit.LocalZ);
+        }
 
-    std::vector<std::shared_ptr<BlockUpdateSubscription::Wakeup>> Wakeups;
-
-    for (auto* Subscriber : Subscribers->second) {
-        if (Subscriber == a_Source) { continue; }
-        if (auto Wakeup = Subscriber->Enqueue({a_Position, Coordinates})) { Wakeups.push_back(std::move(Wakeup)); }
+        // 通知订阅者
+        if (Subscribers == m_BlockUpdateSubscribers.end()) { continue; }
+        const BlockPosition Position{Coordinates.X * ChunkCoordinates::Width + Edit.LocalX, Edit.Y,
+                                     Coordinates.Z * ChunkCoordinates::Width + Edit.LocalZ};
+        for (auto* Subscriber : Subscribers->second) {
+            if (Subscriber == a_Source) { continue; }
+            if (auto Wakeup = Subscriber->Enqueue({Position, Coordinates})) { a_Wakeups.push_back(std::move(Wakeup)); }
+        }
     }
-    Lock.unlock();
-    for (const auto& Wakeup : Wakeups) { Wakeup->Notify(); }
     return true;
+}
+
+void World::QueueSandCheck(ChunkCoordinates a_Chunk, std::int32_t a_LocalX, std::int32_t a_Y, std::int32_t a_LocalZ) {
+    if (a_Y == ChunkData::MinY) { return; }  // 沙子掉到虚空后直接消除
+    const auto X = static_cast<std::int64_t>(a_Chunk.X) * ChunkCoordinates::Width + a_LocalX;
+    const auto Z = static_cast<std::int64_t>(a_Chunk.Z) * ChunkCoordinates::Width + a_LocalZ;
+    if (!std::in_range<std::int32_t>(X) || !std::in_range<std::int32_t>(Z)) { return; }
+
+    const BlockPosition Position{static_cast<std::int32_t>(X), a_Y, static_cast<std::int32_t>(Z)};
+    const auto [Entry, Inserted] = m_QueuedSandChecks.insert(Position);
+    if (!Inserted) { return; }  // 去除重复请求
+    try {
+        m_SandChecks.push_back({Position, AgeInTicks() + SandStepTicks});
+    } catch (...) {
+        m_QueuedSandChecks.erase(Entry);
+        throw;
+    }
 }
 
 void World::RemoveBlockUpdateSubscriber(ChunkCoordinates a_Chunk, BlockUpdateSubscription& a_Subscriber) {

@@ -69,18 +69,28 @@ std::future<GameLoop::Result> GameLoop::Submit(std::int32_t a_EntityId, Command 
 void GameLoop::Run(std::stop_token a_Stop) {
     auto NextTick = Clock::now() + TickInterval;
     while (!a_Stop.stop_requested()) {
-        const auto Now = Clock::now();
-        if (Now >= NextTick) { NextTick += ((Now - NextTick) / TickInterval + 1) * TickInterval; }
-
         std::function<void()> Job;
         {
+            // 游戏现在每Tick至少处理一次事件
             std::unique_lock Lock(m_Mutex);
-            if (!m_JobAvailable.wait_until(Lock, a_Stop, NextTick, [this] { return !m_Jobs.empty(); }) || a_Stop.stop_requested()) { continue; }
-            Job = std::move(m_Jobs.front());
-            m_Jobs.pop_front();
+            const bool       HasJob = m_JobAvailable.wait_until(Lock, a_Stop, NextTick, [this] { return !m_Jobs.empty(); });
+
+            if (a_Stop.stop_requested()) { break; }
+            if (HasJob && Clock::now() < NextTick) {  // 服务器忙时会丢弃超时事件
+                Job = std::move(m_Jobs.front());
+                m_Jobs.pop_front();
+            }
         }
-        // 命令在 tick 之间也能推进，不让同一连接的后续命令固定多等一整刻。
-        Job();
+        if (Job) {
+            // 命令在两刻之间立即处理，不必等到下一刻。
+            Job();
+            continue;
+        }
+
+        m_World->Tick();
+        const auto Finished = Clock::now();
+        // 跳过超时的时间点，不连续补跑，也不改变 50 ms 的调度基准。
+        NextTick += ((Finished - NextTick) / TickInterval + 1) * TickInterval;
     }
 }
 

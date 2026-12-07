@@ -22,6 +22,13 @@ struct ChunkData {
 
     using Heightmap = std::array<std::uint16_t, ColumnCount>;
 
+    struct BlockEdit {
+        std::int32_t LocalX;
+        std::int32_t Y;  // 世界坐标
+        std::int32_t LocalZ;
+        BlockType    Block;
+    };
+
     explicit ChunkData(ChunkCoordinates a_Coordinates) : m_Coordinates(a_Coordinates) {}
 
     ChunkCoordinates m_Coordinates;

@@ -73,20 +73,24 @@ std::pair<ChunkCoordinates, ChunkStorage::Edits> ChunkStorage::ReadChunkEdits(co
     return {Coordinates, std::move(Changes)};
 }
 
-void ChunkStorage::Apply(ChunkData& a_Chunk) const {
+void ChunkStorage::Apply(ChunkData& a_Chunk, const std::function<void(const ChunkData::BlockEdit&)>& a_OnEdit) const {
     const auto Entry = m_Chunks.find(a_Chunk.m_Coordinates);
     if (Entry == m_Chunks.end()) { return; }
     for (const auto& [Index, Block] : Entry->second) {
-        a_Chunk.SetBlock(static_cast<std::int32_t>(Index % Width), ChunkData::MinY + static_cast<std::int32_t>(Index / Columns),
-                         static_cast<std::int32_t>(Index / Width % Width), Block);
+        const ChunkData::BlockEdit Edit{static_cast<std::int32_t>(Index % Width), ChunkData::MinY + static_cast<std::int32_t>(Index / Columns),
+                                        static_cast<std::int32_t>(Index / Width % Width), Block};
+        a_Chunk.SetBlock(Edit.LocalX, Edit.Y, Edit.LocalZ, Edit.Block);
+        a_OnEdit(Edit);
     }
 }
 
-void ChunkStorage::SaveBlock(ChunkCoordinates a_Chunk, std::int32_t a_X, std::int32_t a_Y, std::int32_t a_Z, BlockType a_Block) {
-    const auto Index = static_cast<std::size_t>(a_Y - ChunkData::MinY) * Columns + a_Z * Width + a_X;
+void ChunkStorage::SaveBlocks(ChunkCoordinates a_Chunk, std::span<const ChunkData::BlockEdit> a_Edits) {
     auto& Changes = m_Chunks[a_Chunk];
     auto Updated = Changes;
-    Updated[Index] = a_Block;
+    for (const auto& Edit : a_Edits) {
+        const auto Index = static_cast<std::size_t>(Edit.Y - ChunkData::MinY) * Columns + Edit.LocalZ * Width + Edit.LocalX;
+        Updated[Index] = Edit.Block;
+    }
 
     const auto Path = m_Directory / FileName(a_Chunk);
     auto Temp = Path;

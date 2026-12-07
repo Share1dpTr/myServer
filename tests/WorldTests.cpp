@@ -1,17 +1,128 @@
+#include "Game/GameLoop.h"
 #include "World/BlockUpdateSubscription.h"
 #include "World/World.h"
 
 #include <array>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <thread>
 
 namespace {
+
+bool TestWorldTicksWithoutPlayerCommands() {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+
+    const auto WorldUnderTest = std::make_shared<World>();
+    GameLoop Loop(WorldUnderTest, std::make_shared<PlayerRegistry>());
+    const auto Deadline = Clock::now() + 2s;
+    while (WorldUnderTest->AgeInTicks() < 2 && Clock::now() < Deadline) {
+        std::this_thread::sleep_for(5ms);
+    }
+    if (WorldUnderTest->AgeInTicks() < 2) {
+        std::cerr << "Expected the game loop to tick the world without player commands\n";
+        return false;
+    }
+    return true;
+}
 
 struct TestWakeup final : BlockUpdateSubscription::Wakeup {
     std::function<void()> OnNotify;
     void Notify() noexcept override { OnNotify(); }
 };
+
+void AdvanceTicks(World& a_World, int a_Count) {
+    for (int I = 0; I < a_Count; ++I) { a_World.Tick(); }
+}
+
+bool TestSandUpdates() {
+    World WorldUnderTest;
+    constexpr BlockPosition Support{-1, 66, -17}, Sand{-1, 67, -17};
+    if (!WorldUnderTest.SetBlock(Support, BlockType::Dirt) || !WorldUnderTest.TryPlaceBlock(Support, Sand, BlockType::Sand)) { return false; }
+    AdvanceTicks(WorldUnderTest, 4);  // 有支撑，不应该下落。
+
+    BlockUpdateSubscription Digger(WorldUnderTest);
+    BlockUpdateSubscription Observer(WorldUnderTest);
+    (void)WorldUnderTest.GetChunkSnapshot({-1, -2}, &Digger);
+    (void)WorldUnderTest.GetChunkSnapshot({-1, -2}, &Observer);
+    if (!WorldUnderTest.SetBlock(Support, BlockType::Air, &Digger) || !WorldUnderTest.SetBlock(Support, BlockType::Dirt, &Digger) ||
+        !WorldUnderTest.SetBlock(Support, BlockType::Air, &Digger)) { return false; }
+
+    std::vector<BlockUpdateSubscription::Update> Updates;
+    AdvanceTicks(WorldUnderTest, 3);
+    if (!Observer.TakePending(Updates) || Updates.size() != 1 || WorldUnderTest.GetBlock(Sand.X, Sand.Y, Sand.Z) != BlockType::Sand) {
+        std::cerr << "Sand moved before its fourth tick\n";
+        return false;
+    }
+    WorldUnderTest.Tick();
+    for (auto* Subscriber : {&Digger, &Observer}) {
+        if (!Subscriber->TakePending(Updates) || Updates.size() != 2 || Updates[0].Position != Sand || Updates[1].Position != Support) {
+            std::cerr << "One sand step must notify both subscribers of exactly two changed positions\n";
+            return false;
+        }
+    }
+    if (WorldUnderTest.GetBlock(Sand.X, Sand.Y, Sand.Z) != BlockType::Air ||
+        WorldUnderTest.GetBlock(Support.X, Support.Y, Support.Z) != BlockType::Sand ||
+        WorldUnderTest.GetBlock(Support.X, Support.Y - 1, Support.Z) != BlockType::Air) {
+        std::cerr << "Sand did not move exactly one block despite repeated scheduling\n";
+        return false;
+    }
+    AdvanceTicks(WorldUnderTest, 3);
+    if (WorldUnderTest.GetBlock(Support.X, Support.Y, Support.Z) != BlockType::Sand) {
+        std::cerr << "Sand did not wait four ticks between steps\n";
+        return false;
+    }
+    WorldUnderTest.Tick();
+    if (WorldUnderTest.GetBlock(Support.X, Support.Y - 1, Support.Z) != BlockType::Sand) { return false; }
+    AdvanceTicks(WorldUnderTest, 4);
+    return WorldUnderTest.GetBlock(Sand.X, 64, Sand.Z) == BlockType::Sand && WorldUnderTest.GetBlock(Sand.X, 65, Sand.Z) == BlockType::Air;
+}
+
+bool TestSandSaveAndRetry() {
+    std::string Pattern = (std::filesystem::temp_directory_path() / "myserver-sand-XXXXXX").string();
+    if (!mkdtemp(Pattern.data())) { return false; }
+    struct TempWorld {
+        std::filesystem::path Path;
+        ~TempWorld() {
+            std::error_code Error;
+            std::filesystem::remove_all(Path, Error);
+        }
+    } Directory{Pattern};
+
+    {
+        World WorldUnderTest(Directory.Path);
+        if (!WorldUnderTest.SetBlock({0, 67, 0}, BlockType::Sand)) { return false; }
+        AdvanceTicks(WorldUnderTest, 4);  // 保存一次中途移动，随后重启。
+    }
+    {
+        World WorldUnderTest(Directory.Path);
+        if (WorldUnderTest.GetBlock(0, 67, 0) != BlockType::Air || WorldUnderTest.GetBlock(0, 66, 0) != BlockType::Sand) {
+            std::cerr << "Sand and its former position were not saved together\n";
+            return false;
+        }
+        const auto BlockedTempPath = Directory.Path / "0_0.chunk.tmp";
+        std::filesystem::create_directory(BlockedTempPath);
+        AdvanceTicks(WorldUnderTest, 4);
+        if (WorldUnderTest.GetBlock(0, 66, 0) != BlockType::Sand || WorldUnderTest.GetBlock(0, 65, 0) != BlockType::Air) {
+            std::cerr << "Failed save partially moved sand\n";
+            return false;
+        }
+        std::filesystem::remove(BlockedTempPath);
+        AdvanceTicks(WorldUnderTest, 4);
+        if (WorldUnderTest.GetBlock(0, 66, 0) != BlockType::Air || WorldUnderTest.GetBlock(0, 65, 0) != BlockType::Sand) {
+            std::cerr << "Loaded sand did not resume falling after a failed save\n";
+            return false;
+        }
+        AdvanceTicks(WorldUnderTest, 4);
+    }
+    World Reloaded(Directory.Path);
+    return Reloaded.GetBlock(0, 65, 0) == BlockType::Air && Reloaded.GetBlock(0, 64, 0) == BlockType::Sand;
+}
 
 bool TestCoalescedUpdates() {
     World WorldUnderTest;
@@ -130,5 +241,6 @@ int main() {
         std::cerr << "Unexpected behavior at the world height limits\n";
         return 1;
     }
-    return TestCoalescedUpdates() && TestPendingLimit() && TestDisconnectDuringWakeup() ? 0 : 1;
+    return TestCoalescedUpdates() && TestPendingLimit() && TestDisconnectDuringWakeup() && TestWorldTicksWithoutPlayerCommands() &&
+                   TestSandUpdates() && TestSandSaveAndRetry() ? 0 : 1;
 }

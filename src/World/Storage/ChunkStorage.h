@@ -3,7 +3,9 @@
 #include "../ChunkData.h"
 
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <span>
 #include <unordered_map>
 #include <utility>
 
@@ -15,8 +17,9 @@ class ChunkStorage {
     ChunkStorage(const ChunkStorage&)            = delete;
     ChunkStorage& operator=(const ChunkStorage&) = delete;
 
-    void Apply(ChunkData& a_Chunk) const;
-    void SaveBlock(ChunkCoordinates a_Chunk, std::int32_t a_X, std::int32_t a_Y, std::int32_t a_Z, BlockType a_Block);
+    void Apply(ChunkData& a_Chunk, const std::function<void(const ChunkData::BlockEdit&)>& a_OnEdit) const;
+    // 同一区块内的修改通过一次文件替换提交。
+    void SaveBlocks(ChunkCoordinates a_Chunk, std::span<const ChunkData::BlockEdit> a_Edits);
 
    private:
     using Edits = std::map<std::size_t, BlockType>;

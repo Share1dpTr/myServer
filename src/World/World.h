@@ -1,22 +1,33 @@
 #pragma once
 
 #include "BlockPosition.h"
+#include "BlockUpdateSubscription.h"
 #include "ChunkData.h"
 #include "Storage/ChunkStorage.h"
 
+#include <atomic>
 #include <cstdint>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
-
-class BlockUpdateSubscription;
+#include <vector>
 
 /** @brief 保存所有连接共享的内存区块，按需生成缺失的区块。 */
 class World {
    public:
     World() = default;
     explicit World(const std::filesystem::path& a_SaveDirectory) : m_Storage(std::in_place, a_SaveDirectory) {}
+
+    // 由游戏线程调用，推进一次世界模拟。
+    void Tick();
+
+    // 本次运行已执行的世界刻数；不存盘，可从其他线程读取。
+    [[nodiscard]] std::uint64_t AgeInTicks() const noexcept;
+
     /**
      * @brief 获取区块快照数据，如果有订阅者则让订阅者 `a_Subscriber` 获取区块快照，同时登记订阅区块 `m_BlockUpdateSubscribers`
      * 方便后续发布者更新通知订阅者
@@ -82,13 +93,32 @@ class World {
      */
     bool SetBlockImpl(BlockPosition a_Position, BlockType a_Block, const BlockUpdateSubscription* a_Source, std::optional<BlockPosition> a_Support);
 
+    using Wakeups = std::vector<std::shared_ptr<BlockUpdateSubscription::Wakeup>>;
+
+    // 调用方持有 m_Mutex；先保存整批修改，再更新世界及订阅。调用方解锁后负责唤醒。
+    bool CommitBlockEdits(ChunkData&                            a_Chunk,
+                          std::span<const ChunkData::BlockEdit> a_Edits,
+                          const BlockUpdateSubscription*        a_Source,
+                          Wakeups&                              a_Wakeups);
+
+    // 调用方持有 m_Mutex；这里只排队，实际下落条件在 Tick 时判断。
+    void QueueSandCheck(ChunkCoordinates a_Chunk, std::int32_t a_LocalX, std::int32_t a_Y, std::int32_t a_LocalZ);
+
     // 调用方持有 m_Mutex，且订阅者已登记在此区块。
     void RemoveBlockUpdateSubscriber(ChunkCoordinates a_Chunk, BlockUpdateSubscription& a_Subscriber);
 
     using Subscribers = std::unordered_set<BlockUpdateSubscription*>;  // 裸指针只登记订阅者，不拥有订阅者
 
+    struct SandCheck {
+        BlockPosition Position;
+        std::uint64_t DueTick;
+    };
+
+    std::atomic<std::uint64_t>                                              m_AgeInTicks{0};
     std::optional<ChunkStorage>                                             m_Storage;
     std::mutex                                                              m_Mutex;
     std::unordered_map<ChunkCoordinates, ChunkData, ChunkCoordinatesHash>   m_Chunks;
     std::unordered_map<ChunkCoordinates, Subscribers, ChunkCoordinatesHash> m_BlockUpdateSubscribers;  // 每个区块包含的订阅者
+    std::deque<SandCheck>                                                   m_SandChecks;              // 按到期刻数排列
+    std::unordered_set<BlockPosition, BlockPositionHash>                    m_QueuedSandChecks;
 };

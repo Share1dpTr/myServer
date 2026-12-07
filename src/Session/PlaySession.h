@@ -33,12 +33,12 @@ class PlaySession {
    private:
     class PlayWakeup;
 
-    // 有待确认 ID 时，Deadline 是响应截止时间；否则是下次发送时间。
     struct KeepAliveState {
         using Clock = std::chrono::steady_clock;
 
-        Clock::time_point            Deadline;   // 有待确认 ID 时，Deadline 是响应截止时间；否则是下次发送时间
-        std::optional<std::uint64_t> PendingId;  // 有待确认 ID 时，Deadline 是响应截止时间；否则是下次发送时间
+        Clock::time_point            NextSend;   // 下一次心跳发送的时间 设为 max 表示还未发出
+        std::optional<std::uint64_t> PendingId;  // 待确认 ID ，客户端必须确认此ID，确认回传后清空
+        Clock::time_point            SentAt{};   // 本次心跳发出 (从Outbox缓冲发出) 的时刻
     };
 
     /**

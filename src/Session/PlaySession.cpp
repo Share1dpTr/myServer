@@ -37,15 +37,14 @@ constexpr std::uint32_t ServerboundPlayerLoaded       = 0x2b;
 
 constexpr std::uint32_t InitialTeleportId = 1;
 
-using Clock                                    = std::chrono::steady_clock;
-constexpr auto        KeepAliveInterval        = std::chrono::seconds(15);
-constexpr auto        KeepAliveResponseTimeout = std::chrono::seconds(30);
-constexpr auto        PlayIdleTimeout          = std::chrono::seconds(30);
-constexpr auto        PlayPacketReadTimeout    = std::chrono::seconds(5);
-constexpr auto        PlayerSyncInterval       = std::chrono::milliseconds(50);
-constexpr std::size_t MaxDeferredPackets       = 128;
-constexpr std::size_t MaxDeferredBytes         = 2 * 1024 * 1024;
-constexpr std::size_t ChunksPerLoop            = 8;
+using Clock                                 = std::chrono::steady_clock;
+constexpr auto        KeepAliveInterval     = std::chrono::seconds(15);
+constexpr auto        PlayIdleTimeout       = std::chrono::seconds(30);
+constexpr auto        PlayPacketReadTimeout = std::chrono::seconds(5);
+constexpr auto        PlayerSyncInterval    = std::chrono::milliseconds(50);
+constexpr std::size_t MaxDeferredPackets    = 128;
+constexpr std::size_t MaxDeferredBytes      = 2 * 1024 * 1024;
+constexpr std::size_t ChunksPerLoop         = 8;
 
 }  // namespace
 
@@ -102,21 +101,18 @@ bool PlaySession::CheckPlayReadDeadlines(Clock::time_point a_Now, Clock::time_po
 
 // 定时发包，每轮检测心跳和下一批次区块是否可以发送，如果条件满足就在 `m_ChunkBatch` 构造一批新的可发送区块队列
 bool PlaySession::QueueDuePlayPackets(Clock::time_point a_Now, KeepAliveState& a_KeepAlive) {
-    if (a_Now >= a_KeepAlive.Deadline) {
-        if (a_KeepAlive.PendingId != std::nullopt) {
-            std::cerr << "Play keep-alive timed out for " << m_Username << '\n';
-            return false;
-        }
-
+    // 心跳超时不断连，仅测量延迟
+    if (a_Now >= a_KeepAlive.NextSend) {
         const auto Id = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(a_Now.time_since_epoch()).count());
         if (!m_Outbox.Enqueue(Protocol774::BuildKeepAlivePayload(Id), [&a_KeepAlive, Id] {
                 a_KeepAlive.PendingId = Id;
-                a_KeepAlive.Deadline  = Clock::now() + KeepAliveResponseTimeout;
+                a_KeepAlive.SentAt    = Clock::now();
+                a_KeepAlive.NextSend  = a_KeepAlive.SentAt + KeepAliveInterval;
             })) {
             return false;
         }
         // 已入队但尚未写出；此时只受出站写入期限约束。
-        a_KeepAlive.Deadline = Clock::time_point::max();
+        a_KeepAlive.NextSend = Clock::time_point::max();
     }
 
     // 在 `m_ChunkBatch` 构造一批新的可发送区块队列首部
@@ -135,7 +131,7 @@ bool PlaySession::QueueDuePlayPackets(Clock::time_point a_Now, KeepAliveState& a
 Clock::time_point PlaySession::NextPlayWakeTime(Clock::time_point a_PacketDeadline, const KeepAliveState& a_KeepAlive) const {
     const auto PlayerSync = IsPlayerReady() ? m_NextPlayerSync : Clock::time_point::max();
     const auto NextBatch  = !m_ChangingView && !m_ChunkBatch && m_Outbox.Empty() ? m_View.NextBatchTime() : Clock::time_point::max();
-    return std::min({a_PacketDeadline, a_KeepAlive.Deadline, NextBatch, m_View.AcknowledgmentDeadline(), PlayerSync, m_Outbox.Deadline(),
+    return std::min({a_PacketDeadline, a_KeepAlive.NextSend, NextBatch, m_View.AcknowledgmentDeadline(), PlayerSync, m_Outbox.Deadline(),
                      m_ChunkOutbox.Deadline()});
 }
 
@@ -219,16 +215,19 @@ bool PlaySession::HandleTeleportConfirm(std::span<const std::uint8_t> a_Payload)
 bool PlaySession::HandleKeepAliveResponse(std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive) {
     std::size_t   Offset      = 0;
     std::uint64_t KeepAliveId = 0;
-    if (!a_KeepAlive.PendingId || !PacketDecoding::ReadBigEndian(a_Payload, Offset, KeepAliveId) || (Offset != a_Payload.size())) { return true; }
 
-    const auto Now = Clock::now();
-    if (Now >= a_KeepAlive.Deadline) { return false; }
-    if (KeepAliveId == *a_KeepAlive.PendingId) {
-        // 服务端发出心跳包时，会把包里的 ID 存到 PendingId。客户端收到后，会在回复里原样带回这个 ID。
-        // 确认心跳后置空ID表示本轮确认结束
-        a_KeepAlive.PendingId.reset();
-        a_KeepAlive.Deadline = Now + KeepAliveInterval;
+    if (!a_KeepAlive.PendingId || !PacketDecoding::ReadBigEndian(a_Payload, Offset, KeepAliveId) || Offset != a_Payload.size() ||
+        KeepAliveId != *a_KeepAlive.PendingId) {
+        return true;  // 必须回复上一轮的心跳PendingId，否则会被抛弃
     }
+
+    const auto Now       = Clock::now();
+    const auto RoundTrip = std::chrono::duration_cast<std::chrono::milliseconds>(Now - a_KeepAlive.SentAt);
+    std::clog << "Play latency for " << m_Username << ": " << RoundTrip.count() << " ms\n";
+    a_KeepAlive.PendingId.reset();
+    // 若下一次心跳已经排队，不改变它的发送状态。
+    if (a_KeepAlive.NextSend != Clock::time_point::max()) { a_KeepAlive.NextSend = Now + KeepAliveInterval; }
+
     return true;
 }
 

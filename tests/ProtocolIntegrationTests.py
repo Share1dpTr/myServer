@@ -656,10 +656,9 @@ class ProtocolIntegrationTests(unittest.TestCase):
             connection.sendall(chunk_ack[2:])
             connection.sendall(frame(encode_varint(0x1B) + keep_alive_packet[offset:]))
 
-            # A matching reply schedules another heartbeat. A wrong reply leaves its deadline in place.
+            # A matching reply schedules another heartbeat; invalid replies do not acknowledge it.
             connection.settimeout(18)
             next_keep_alive = read_packet(connection)
-            received_at = time.monotonic()
             packet_id, offset = decode_varint(next_keep_alive)
             self.assertEqual(packet_id, 0x2B)
             self.assertEqual(len(next_keep_alive) - offset, 8)
@@ -668,10 +667,20 @@ class ProtocolIntegrationTests(unittest.TestCase):
             # A matching ID with trailing bytes must not acknowledge the heartbeat.
             connection.sendall(frame(b"\x1b" + next_keep_alive[1:] + b"\x00"))
 
-            # An unfinished length prefix cannot postpone the 30-second response deadline.
-            time.sleep(max(0, received_at + 27 - time.monotonic()))
+            # Keep sending ordinary Play traffic but never acknowledge the next two heartbeats.
+            # The session survives past the former 30-second heartbeat response deadline.
+            connection.sendall(frame(b"\x2b"))
+            previous = next_keep_alive
+            for _ in range(2):
+                probe = read_packet(connection)
+                self.assertEqual(probe[0], 0x2B)
+                self.assertNotEqual(probe, previous)
+                previous = probe
+                connection.sendall(frame(b"\x2b"))
+
+            # An unfinished packet still has its own 5-second read deadline.
             connection.sendall(b"\x80")
-            connection.settimeout(4.5)
+            connection.settimeout(7)
             self.assertEqual(connection.recv(1), b"")
 
     def test_play_rejects_invalid_teleport_confirmation(self):
@@ -1088,8 +1097,11 @@ class ProtocolIntegrationTests(unittest.TestCase):
             last_input = time.monotonic()
             idle.settimeout(20)
             self.assertEqual(read_packet(idle)[0], 0x2B)
-            idle.settimeout(max(0.1, last_input + 34 - time.monotonic()))
-            self.assertEqual(idle.recv(1), b"")
+            while True:
+                idle.settimeout(max(0.1, last_input + 34 - time.monotonic()))
+                if not idle.recv(1, socket.MSG_PEEK):
+                    break
+                self.assertEqual(read_packet(idle)[0], 0x2B)
             self.assertGreaterEqual(time.monotonic() - last_input, 28)
 
             with self._connect() as reconnected:

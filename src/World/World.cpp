@@ -14,7 +14,9 @@
 
 namespace {
 // TODO: 原版客户端是按照重力下落ticks计数逐渐加快的算法，这里暂时先使用简化版本
-constexpr std::uint64_t SandStepTicks = 4;  // 20 TPS 时每格约 200 ms。
+constexpr std::uint64_t SandStepTicks         = 4;    // 沙子下落一格的ticks
+constexpr std::uint64_t ChunkEvictionInterval = 20;   // 每轮区块回收间隔的ticks
+constexpr std::uint64_t ChunkIdleTicks        = 600;  // 区块回收前等待的ticks
 }  // namespace
 
 void World::Tick() {
@@ -38,7 +40,7 @@ void World::Tick() {
         for (const auto Position : Batch) {
             const auto X     = SplitBlockCoordinate(Position.X);
             const auto Z     = SplitBlockCoordinate(Position.Z);
-            auto&      Chunk = m_Chunks.at({X.Chunk, Z.Chunk});
+            auto&      Chunk = m_Chunks.at({X.Chunk, Z.Chunk}).Data;
             const auto Below = Position.Y - 1;
             if (Chunk.GetBlock(X.Local, Position.Y, Z.Local) != BlockType::Sand || Chunk.GetBlock(X.Local, Below, Z.Local) != BlockType::Air) {
                 continue;
@@ -48,6 +50,7 @@ void World::Tick() {
                                    ChunkData::BlockEdit{X.Local, Below, Z.Local, BlockType::Sand}};
             if (!CommitBlockEdits(Chunk, Edits, nullptr, PendingWakeups)) { QueueSandCheck(Chunk.m_Coordinates, X.Local, Position.Y, Z.Local); }
         }
+        if (Tick % ChunkEvictionInterval == 0) { EvictIdleChunks(Tick); }
     }
     for (const auto& Wakeup : PendingWakeups) { Wakeup->Notify(); }
 }
@@ -56,9 +59,32 @@ std::uint64_t World::AgeInTicks() const noexcept {
     return m_AgeInTicks.load(std::memory_order_relaxed);
 }
 
+std::size_t World::LoadedChunkCount() const {
+    const std::lock_guard Lock(m_Mutex);
+    return m_Chunks.size();
+}
+
+// TODO:把暂时没人修改过的区块从服务端内存里移除，这一版先删除
+void World::EvictIdleChunks(std::uint64_t a_Tick) {
+    std::unordered_set<ChunkCoordinates, ChunkCoordinatesHash> ChunksWithSandChecks;
+    for (const auto& Check : m_SandChecks) {
+        ChunksWithSandChecks.insert({SplitBlockCoordinate(Check.Position.X).Chunk, SplitBlockCoordinate(Check.Position.Z).Chunk});
+    }
+
+    // 删除区块需要满足 空闲600ticks，没有修改过区块， 没有订阅者，没有待处理沙子等特殊方块
+    std::erase_if(m_Chunks, [&](const auto& Entry) {
+        const auto& [Coordinates, Chunk] = Entry;
+        return a_Tick - Chunk.LastUsedTick >= ChunkIdleTicks && !Chunk.HasUnsavedEdits && !m_BlockUpdateSubscribers.contains(Coordinates) &&
+               !ChunksWithSandChecks.contains(Coordinates);
+    });
+}
+
 ChunkData& World::GetOrGenerateChunk(ChunkCoordinates a_Coordinates) {
     const auto Existing = m_Chunks.find(a_Coordinates);
-    if (Existing != m_Chunks.end()) { return Existing->second; }
+    if (Existing != m_Chunks.end()) {
+        Existing->second.LastUsedTick = AgeInTicks();
+        return Existing->second.Data;
+    }
 
     auto Chunk = FlatWorld::GenerateChunk(a_Coordinates);
     if (m_Storage != std::nullopt) {
@@ -67,16 +93,17 @@ ChunkData& World::GetOrGenerateChunk(ChunkCoordinates a_Coordinates) {
             if (Edit.Block == BlockType::Sand) { QueueSandCheck(a_Coordinates, Edit.LocalX, Edit.Y, Edit.LocalZ); }
         });
     }
-    return m_Chunks.emplace(a_Coordinates, std::move(Chunk)).first->second;
+    return m_Chunks.emplace(a_Coordinates, CachedChunk{std::move(Chunk), AgeInTicks()}).first->second.Data;
 }
 
 ChunkData World::GetChunkSnapshot(ChunkCoordinates a_Coordinates, BlockUpdateSubscription* a_Subscriber) {
     const std::lock_guard Lock(m_Mutex);
+    const auto&           Chunk = GetOrGenerateChunk(a_Coordinates);
     if (a_Subscriber != nullptr) {
         assert(&a_Subscriber->m_World == this);
         if (a_Subscriber->m_Chunks.insert(a_Coordinates).second) { m_BlockUpdateSubscribers[a_Coordinates].insert(a_Subscriber); }
     }
-    return GetOrGenerateChunk(a_Coordinates);
+    return Chunk;
 }
 
 std::optional<BlockType> World::GetBlock(std::int32_t a_X, std::int32_t a_Y, std::int32_t a_Z) {
@@ -142,6 +169,8 @@ bool World::CommitBlockEdits(ChunkData&                            a_Chunk,
             std::cerr << "Could not save chunk (" << Coordinates.X << ", " << Coordinates.Z << "): " << Error.what() << '\n';
             return false;
         }
+    } else {
+        m_Chunks.at(Coordinates).HasUnsavedEdits = true;  // 修改过的区块就不能删除了
     }
     // 更新区块方块
     for (const auto& Edit : a_Edits) { a_Chunk.SetBlock(Edit.LocalX, Edit.Y, Edit.LocalZ, Edit.Block); }
@@ -190,6 +219,8 @@ void World::RemoveBlockUpdateSubscriber(ChunkCoordinates a_Chunk, BlockUpdateSub
     assert(Subscribers != m_BlockUpdateSubscribers.end());
     Subscribers->second.erase(&a_Subscriber);
 
-    // 只移除订阅记录，区块数据保留在内存中。
-    if (Subscribers->second.empty()) { m_BlockUpdateSubscribers.erase(Subscribers); }
+        if (Subscribers->second.empty()) {
+        m_BlockUpdateSubscribers.erase(Subscribers);
+        m_Chunks.at(a_Chunk).LastUsedTick = AgeInTicks();
+    }
 }

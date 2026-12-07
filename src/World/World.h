@@ -28,6 +28,9 @@ class World {
     // 本次运行已执行的世界刻数；不存盘，可从其他线程读取。
     [[nodiscard]] std::uint64_t AgeInTicks() const noexcept;
 
+    // 仅统计当前驻留内存的区块，不包括存档中的区块。
+    [[nodiscard]] std::size_t LoadedChunkCount() const;
+
     /**
      * @brief 获取区块快照数据，如果有订阅者则让订阅者 `a_Subscriber` 获取区块快照，同时登记订阅区块 `m_BlockUpdateSubscribers`
      * 方便后续发布者更新通知订阅者
@@ -107,6 +110,8 @@ class World {
     // 调用方持有 m_Mutex，且订阅者已登记在此区块。
     void RemoveBlockUpdateSubscriber(ChunkCoordinates a_Chunk, BlockUpdateSubscription& a_Subscriber);
 
+    void EvictIdleChunks(std::uint64_t a_Tick);
+
     using Subscribers = std::unordered_set<BlockUpdateSubscription*>;  // 裸指针只登记订阅者，不拥有订阅者
 
     struct SandCheck {
@@ -114,10 +119,16 @@ class World {
         std::uint64_t DueTick;
     };
 
+    struct CachedChunk {
+        ChunkData     Data;
+        std::uint64_t LastUsedTick;
+        bool          HasUnsavedEdits = false;
+    };
+
     std::atomic<std::uint64_t>                                              m_AgeInTicks{0};
-    std::optional<ChunkStorage>                                             m_Storage;
-    std::mutex                                                              m_Mutex;
-    std::unordered_map<ChunkCoordinates, ChunkData, ChunkCoordinatesHash>   m_Chunks;
+    std::optional<ChunkStorage>                                             m_Storage;  // 区块保存器
+    mutable std::mutex                                                      m_Mutex;
+    std::unordered_map<ChunkCoordinates, CachedChunk, ChunkCoordinatesHash> m_Chunks;
     std::unordered_map<ChunkCoordinates, Subscribers, ChunkCoordinatesHash> m_BlockUpdateSubscribers;  // 每个区块包含的订阅者
     std::deque<SandCheck>                                                   m_SandChecks;              // 按到期刻数排列
     std::unordered_set<BlockPosition, BlockPositionHash>                    m_QueuedSandChecks;

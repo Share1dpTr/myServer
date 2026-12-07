@@ -40,6 +40,37 @@ void AdvanceTicks(World& a_World, int a_Count) {
     for (int I = 0; I < a_Count; ++I) { a_World.Tick(); }
 }
 
+bool TestIdleChunkEviction() {
+    World WorldUnderTest;
+    constexpr ChunkCoordinates Shared{0, 0}, ReadOnly{1, 0};
+    BlockUpdateSubscription First(WorldUnderTest);
+    {
+        BlockUpdateSubscription Last(WorldUnderTest);
+        (void)WorldUnderTest.GetChunkSnapshot(Shared, &First);
+        (void)WorldUnderTest.GetChunkSnapshot(Shared, &Last);
+        (void)WorldUnderTest.GetChunkSnapshot(ReadOnly);
+        if (!WorldUnderTest.SetBlock({32, 64, 0}, BlockType::Dirt)) { return false; }
+
+        AdvanceTicks(WorldUnderTest, 580);
+        (void)WorldUnderTest.GetChunkSnapshot(ReadOnly);  // 读操作刷新空闲时间。
+        First.ForgetChunks(std::array{Shared});
+        AdvanceTicks(WorldUnderTest, 20);
+        if (WorldUnderTest.LoadedChunkCount() != 3) { return false; }
+        AdvanceTicks(WorldUnderTest, 580);
+        if (WorldUnderTest.LoadedChunkCount() != 2) {
+            std::cerr << "Expected only the idle, unmodified chunk to be evicted\n";
+            return false;
+        }
+    }
+    AdvanceTicks(WorldUnderTest, 599);
+    if (WorldUnderTest.LoadedChunkCount() != 2) {
+        std::cerr << "Eviction grace period must start when the last subscriber leaves\n";
+        return false;
+    }
+    WorldUnderTest.Tick();
+    return WorldUnderTest.LoadedChunkCount() == 1 && WorldUnderTest.GetBlock(32, 64, 0) == BlockType::Dirt;
+}
+
 bool TestSandUpdates() {
     World WorldUnderTest;
     constexpr BlockPosition Support{-1, 66, -17}, Sand{-1, 67, -17};
@@ -121,7 +152,20 @@ bool TestSandSaveAndRetry() {
         AdvanceTicks(WorldUnderTest, 4);
     }
     World Reloaded(Directory.Path);
-    return Reloaded.GetBlock(0, 65, 0) == BlockType::Air && Reloaded.GetBlock(0, 64, 0) == BlockType::Sand;
+    if (Reloaded.GetBlock(0, 65, 0) != BlockType::Air || Reloaded.GetBlock(0, 64, 0) != BlockType::Sand) { return false; }
+    if (!Reloaded.SetBlock({16, 240, 0}, BlockType::Sand)) { return false; }
+    AdvanceTicks(Reloaded, 600);
+    if (Reloaded.LoadedChunkCount() != 1) {
+        std::cerr << "Eviction must retain the chunk with a pending sand check, but not the settled one\n";
+        return false;
+    }
+    AdvanceTicks(Reloaded, 120);
+    if (Reloaded.LoadedChunkCount() != 0) {
+        std::cerr << "The chunk should be evicted after the sand settles\n";
+        return false;
+    }
+    return Reloaded.GetBlock(16, 240, 0) == BlockType::Air && Reloaded.GetBlock(16, 64, 0) == BlockType::Sand &&
+           Reloaded.GetBlock(0, 64, 0) == BlockType::Sand;
 }
 
 bool TestCoalescedUpdates() {
@@ -242,5 +286,5 @@ int main() {
         return 1;
     }
     return TestCoalescedUpdates() && TestPendingLimit() && TestDisconnectDuringWakeup() && TestWorldTicksWithoutPlayerCommands() &&
-                   TestSandUpdates() && TestSandSaveAndRetry() ? 0 : 1;
+                   TestSandUpdates() && TestSandSaveAndRetry() && TestIdleChunkEviction() ? 0 : 1;
 }

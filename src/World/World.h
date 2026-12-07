@@ -18,7 +18,10 @@ class World {
     World() = default;
     explicit World(const std::filesystem::path& a_SaveDirectory) : m_Storage(std::in_place, a_SaveDirectory) {}
     /**
-     * @brief 让订阅者 `a_Subscriber` 获取区块快照，同时登记订阅区块 `m_BlockUpdateSubscribers` 方便后续发布者更新通知订阅者
+     * @brief 获取区块快照数据，如果有订阅者则让订阅者 `a_Subscriber` 获取区块快照，同时登记订阅区块 `m_BlockUpdateSubscribers`
+     * 方便后续发布者更新通知订阅者
+     * @param [in] a_Coordinates 需要获取区块的位置
+     * @param [in] a_Subscriber 需要对这个区块订阅的订阅者，可为空，表示仅获取该区块数据
      * @return `a_Coordinates` 对应区块数据的拷贝
      * @note 互斥操作，使用 `std::mutex` 上锁
      */

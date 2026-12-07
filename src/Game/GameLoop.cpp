@@ -75,10 +75,7 @@ void GameLoop::Run(std::stop_token a_Stop) {
         std::function<void()> Job;
         {
             std::unique_lock Lock(m_Mutex);
-            if (!m_JobAvailable.wait_until(Lock, a_Stop, NextTick, [this] { return !m_Jobs.empty(); }) ||
-                a_Stop.stop_requested()) {
-                continue;
-            }
+            if (!m_JobAvailable.wait_until(Lock, a_Stop, NextTick, [this] { return !m_Jobs.empty(); }) || a_Stop.stop_requested()) { continue; }
             Job = std::move(m_Jobs.front());
             m_Jobs.pop_front();
         }

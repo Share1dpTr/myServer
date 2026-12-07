@@ -25,19 +25,20 @@ void PlayerRegistry::Remove(std::int32_t a_EntityId) {
     m_Players.erase(Player);
 }
 
-void PlayerRegistry::PublishState(std::int32_t a_EntityId, const PlayerPose& a_Pose, HotbarItem a_MainHand) {
+void PlayerRegistry::PublishState(const std::int32_t a_EntityId, const PlayerPose& a_Pose, const HotbarItem a_MainHand) {
     const std::lock_guard Lock(m_Mutex);
     auto&                 Player = m_Players.at(a_EntityId);
     if (Player.Pose == a_Pose && Player.MainHand == a_MainHand) { return; }
 
-    Player.Pose = a_Pose;
+    Player.Pose     = a_Pose;
     Player.MainHand = a_MainHand;
     ++m_Revision;
 }
 
-std::optional<PlayerRegistry::Snapshot> PlayerRegistry::SnapshotIfChanged(std::optional<std::uint64_t> a_KnownRevision, std::int32_t a_ViewerId) {
+std::optional<PlayerRegistry::Snapshot> PlayerRegistry::SnapshotIfChanged(const std::optional<std::uint64_t> a_KnownRevision,
+                                                                          const std::int32_t                 a_ViewerId) const {
     const std::lock_guard Lock(m_Mutex);
-    if (a_KnownRevision == m_Revision) { return std::nullopt; }
+    if (a_KnownRevision == m_Revision) { return std::nullopt; }  // 修订号相同表示玩家状态未改变
 
     Snapshot Result{m_Revision, {}};
     for (const auto& [EntityId, Player] : m_Players) {
@@ -50,7 +51,5 @@ std::optional<PlayerRegistry::Snapshot> PlayerRegistry::SnapshotIfChanged(std::o
 
 std::size_t PlayerRegistry::OnlineCount() const {
     const std::lock_guard Lock(m_Mutex);
-    return static_cast<std::size_t>(std::ranges::count_if(m_Players, [](const auto& a_Player) {
-        return a_Player.second.Pose.has_value();
-    }));
+    return static_cast<std::size_t>(std::ranges::count_if(m_Players, [](const auto& a_Player) { return a_Player.second.Pose.has_value(); }));
 }

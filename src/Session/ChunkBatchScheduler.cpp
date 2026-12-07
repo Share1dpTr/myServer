@@ -15,7 +15,7 @@ void ChunkBatchScheduler::SetPendingChunks(std::vector<ChunkCoordinates> a_Chunk
 }
 
 void ChunkBatchScheduler::Acknowledge(float a_DesiredChunksPerTick) {
-    if (!m_AcknowledgmentDeadline) { return; }
+    if (m_AcknowledgmentDeadline == std::nullopt) { return; }
 
     m_DesiredChunksPerTick = std::clamp(static_cast<double>(a_DesiredChunksPerTick), MinChunksPerTick, MaxChunksPerTick);
     m_AcknowledgmentDeadline.reset();
@@ -54,10 +54,10 @@ void ChunkBatchScheduler::BeginBatch(std::size_t a_ChunkCount, Clock::time_point
     m_FractionalQuota = Quota - std::floor(Quota);
     m_PendingChunks.erase(m_PendingChunks.begin(), m_PendingChunks.begin() + static_cast<std::ptrdiff_t>(a_ChunkCount));
     m_LastBatchStartedAt = a_StartedAt;
-    m_BatchInProgress = true;
+    m_BatchInProgress    = true;
 }
 
 void ChunkBatchScheduler::FinishBatch(Clock::time_point a_FinishedAt) {
-    m_BatchInProgress = false;
+    m_BatchInProgress        = false;
     m_AcknowledgmentDeadline = a_FinishedAt + AcknowledgmentTimeout;
 }

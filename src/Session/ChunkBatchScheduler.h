@@ -74,6 +74,6 @@ class ChunkBatchScheduler {
     Clock::time_point                m_LastBatchStartedAt   = Clock::time_point::min();  // 上一批开始发送的时间，最小值表示尚未发送过。
     double                           m_DesiredChunksPerTick = MaxChunksPerTick;          // 当前采用的发送速率，单位为区块数每Tick。
     double                           m_FractionalQuota      = 0.0;                       // 上一批预算的小数部分，留给下一批累积。
-    bool m_BatchInProgress = false;
+    bool                             m_BatchInProgress      = false;                     //
     std::optional<Clock::time_point> m_AcknowledgmentDeadline;                           // 有值时表示正在等待上一批的确认。
 };

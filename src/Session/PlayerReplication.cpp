@@ -6,9 +6,9 @@
 
 #include <utility>
 
-bool PlayerReplication::Sync(PlayOutbox& a_Outbox, PlayerRegistry& a_Players, std::int32_t a_ViewerId, const ChunkView& a_View) {
+bool PlayerReplication::Sync(PlayOutbox& a_Outbox, const PlayerRegistry& a_Players, const std::int32_t a_ViewerId, const ChunkView& a_View) {
     auto Snapshot = a_Players.SnapshotIfChanged(m_SeenPlayerRevision, a_ViewerId);
-    if (!Snapshot) { return true; }
+    if (Snapshot == std::nullopt) { return true; }  // 全局玩家快照没有改变
 
     auto& Players = Snapshot->Players;
     std::erase_if(Players, [&a_View](const auto& a_Player) {
@@ -45,7 +45,7 @@ bool PlayerReplication::Sync(PlayOutbox& a_Outbox, PlayerRegistry& a_Players, st
             if (!a_Outbox.Enqueue(Protocol774::BuildMainHandEquipmentPayload(EntityId, Player.MainHand))) { return false; }
         }
     }
-    m_VisiblePlayers = std::move(Players);
+    m_VisiblePlayers     = std::move(Players);
     m_SeenPlayerRevision = Snapshot->Revision;
     return true;
 }

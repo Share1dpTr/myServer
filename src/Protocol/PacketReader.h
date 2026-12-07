@@ -30,7 +30,7 @@ class PacketReader {
     // 最多调用一次 recv，保留长度前缀和包体的读取进度。
     Result Read(int a_Socket, int a_Flags);
 
-    // 取出完整包的 ID 和载荷视图。再次读取或销毁读取器前须用完视图。
+    // 取出完整包的 ID 和载荷。再次读取或销毁读取器前须用完视图。
     std::optional<PacketView> TakePacket();
 
     // 用于需要按顺序接收完整包的阻塞阶段。

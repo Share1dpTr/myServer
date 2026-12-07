@@ -17,8 +17,11 @@ class ChunkView {
     static constexpr std::int32_t ViewDistance = 8;  // 视区在每个水平方向延伸的区块数。
 
     [[nodiscard]] std::optional<ChunkCoordinates> Center() const;
-    // 区块已加入有序输出；写入进度由 Play 会话跟踪。
-    [[nodiscard]] bool                            HasSentChunk(ChunkCoordinates a_Chunk) const;
+
+    /**
+     * @brief 从发送区块表 `m_SentInView` 检查是否已经发给客户端并且还在视区内
+     */
+    [[nodiscard]] bool HasSentChunk(ChunkCoordinates a_Chunk) const;
 
     /**
      * @brief 更新视区，保留仍在范围内的已发区块，并从新中心向外逐圈重建待发队列 `m_Batches.m_PendingChunks`
@@ -27,7 +30,7 @@ class ChunkView {
     [[nodiscard]] std::vector<ChunkCoordinates> MoveCenter(ChunkCoordinates a_Center);
 
     /**
-     * @brief 确认上一批并更新后续发送速率。没有待确认批次时忽略反馈。
+     * @brief 确认上一批区块，并更新后续发送速率。没有待确认批次时忽略反馈。
      * @param[in] a_DesiredChunksPerTick 客户端期望每游戏刻接收的区块数，可以是小数。
      * @pre 调用方已校验速率为有限正数。
      */

@@ -24,7 +24,7 @@ struct PlayerSnapshot {
     HotbarItem    MainHand;
 };
 
-// 全服共享玩家身份及已进入世界的玩家位置。快照由各连接线程自行发送。
+// 全服玩家状态表
 class PlayerRegistry {
    public:
     struct Snapshot {
@@ -58,33 +58,33 @@ class PlayerRegistry {
     void Remove(std::int32_t a_EntityId);
 
     /**
-     * @brief 同时发布玩家姿态和主手物品，供其他连接同步。
+     * @brief 发布玩家姿态和主手物品，供其他连接同步。
      *
      * 首次发布或任一字段变化时递增全局修订号。
      *
-     * @param a_EntityId 已注册玩家的实体 ID。
-     * @param a_Pose 玩家最新姿态。
-     * @param a_MainHand 玩家当前选中槽位中的物品。
+     * @param [in] a_EntityId 已注册玩家的实体 ID。
+     * @param [in] a_Pose 玩家最新姿态。
+     * @param [in] a_MainHand 玩家当前选中槽位中的物品。
      * @pre `a_EntityId` 必须存在于注册表中。
      * @throws std::out_of_range 当实体 ID 未注册时由内部 `unordered_map::at`
      *         抛出。
      * @note 该函数由 `m_Mutex` 保护，可从多个连接线程调用。
      */
-    void PublishState(std::int32_t a_EntityId, const PlayerPose& a_Pose, HotbarItem a_MainHand);
+    void PublishState(const std::int32_t a_EntityId, const PlayerPose& a_Pose, const HotbarItem a_MainHand);
 
     /**
      * @brief 获取自指定修订号以来发生变化的全量玩家快照。
      *
      * 快照只包含已经发布位置且不属于观察者自身的玩家。若
      * `a_KnownRevision` 与当前修订号相同，则返回 `std::nullopt`；传入空值
-     * 或旧修订号时返回包含当前修订号的全量快照，而不是增量差异。
+     * 或旧修订号时返回包含当前修订号的全量快照。
      *
-     * @param a_KnownRevision 观察者已经处理过的修订号；空值表示强制获取快照。
-     * @param a_ViewerId 观察者自身的实体 ID，该玩家不会出现在结果中。
+     * @param [in] a_KnownRevision 观察者已经处理过的修订号；空值表示强制获取快照。
+     * @param [in] a_ViewerId 观察者自身的实体 ID，该玩家不会出现在结果中。
      * @return 修订号已变化时返回快照，否则返回 `std::nullopt`。
      * @note 该函数由 `m_Mutex` 保护，快照内容在解锁后由调用方独立持有。
      */
-    std::optional<Snapshot> SnapshotIfChanged(std::optional<std::uint64_t> a_KnownRevision, std::int32_t a_ViewerId);
+    std::optional<Snapshot> SnapshotIfChanged(const std::optional<std::uint64_t> a_KnownRevision, const std::int32_t a_ViewerId) const;
 
     // 玩家首次发布姿态后计为在线。
     [[nodiscard]] std::size_t OnlineCount() const;
@@ -96,8 +96,8 @@ class PlayerRegistry {
         HotbarItem                MainHand{};
     };
 
-    mutable std::mutex                              m_Mutex;
+    mutable std::mutex                      m_Mutex;
     std::unordered_map<std::int32_t, Entry> m_Players;
     std::uint32_t                           m_NextEntityId = 1;
-    std::uint64_t                           m_Revision     = 0;  // 玩家可见状态的修订号。
+    std::uint64_t                           m_Revision     = 0;  // 修订号
 };

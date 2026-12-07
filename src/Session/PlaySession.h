@@ -41,11 +41,16 @@ class PlaySession {
         std::optional<std::uint64_t> PendingId;  // 有待确认 ID 时，Deadline 是响应截止时间；否则是下次发送时间
     };
 
-    // 记录当前区块批次发送进度
+    /**
+     * @brief 记录当前区块批次发送进度
+     * @param Chunks 本批要发送的区块坐标，按发送顺序排列
+     * @param NextToQueue 下一个要序列化并入队的区块下标
+     * @param Written 已经完整写入 socket 的区块数
+     */
     struct PendingChunkBatch {
-        std::vector<ChunkCoordinates> Chunks;           // 本批要发送的区块坐标，按发送顺序排列。
-        std::size_t                   NextToQueue = 0;  // 下一个要序列化并入队的区块下标。
-        std::size_t                   Written     = 0;  // 已经完整写入 socket 的区块数。
+        std::vector<ChunkCoordinates> Chunks;           // 本批要发送的区块坐标，按发送顺序排列
+        std::size_t                   NextToQueue = 0;  // 下一个要序列化并入队的区块下标
+        std::size_t                   Written     = 0;  // 已经完整写入 socket 的区块数
     };
 
     bool SendPlayInitialization();
@@ -79,13 +84,12 @@ class PlaySession {
      */
     bool UpdateChunkView(ChunkCoordinates a_Center);
 
-    bool BeginChunkBatch(ChunkView::Clock::time_point a_StartedAt);
     bool QueueChunkBatchSlice();
     bool FlushPlayOutput();
 
     /**
      * @brief  从订阅者`m_BlockUpdates` 的待更新方块事件的缓冲 `.m_Pending` 中取出待发送的事件，然后向客户端发送更新后的方块
-     *
+     * @return 当取出队列失败 (待更新队列满) 或者传入 `m_Outbox` 失败时返回 false
      */
     bool SendPendingBlockUpdates();
     bool IsPlayerReady() const;
@@ -103,14 +107,14 @@ class PlaySession {
 
     bool HandleTeleportConfirm(std::span<const std::uint8_t> a_Payload);
     bool HandleKeepAliveResponse(std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive);
-    bool HandleChunkBatchReceived(std::span<const std::uint8_t> a_Payload);  // 向客户端发送区块完成后，处理向服务端回送的期望发送速率
+    bool HandleChunkBatchReceived(std::span<const std::uint8_t> a_Payload);
     bool HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload);  // 更新玩家位置`m_Pose`
-    bool HandlePlayerAction(std::span<const std::uint8_t> a_Payload);
+    bool HandleBlockDigging(std::span<const std::uint8_t> a_Payload);
     bool HandlePickItemFromBlock(std::span<const std::uint8_t> a_Payload);
 
     bool HandleSetCarriedItem(std::span<const std::uint8_t> a_Payload);
     bool HandleSetCreativeSlot(std::span<const std::uint8_t> a_Payload);
-    bool HandleUseItemOn(std::span<const std::uint8_t> a_Payload);
+    bool HandleBlockPlacement(std::span<const std::uint8_t> a_Payload);
     bool DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload);
 
     bool CheckPlayReadDeadlines(std::chrono::steady_clock::time_point a_Now, std::chrono::steady_clock::time_point a_PacketDeadline) const;
@@ -121,27 +125,31 @@ class PlaySession {
                                                            const KeepAliveState&                 a_KeepAlive) const;
     void                                  RunPlayLoop();
 
-    int                                      m_Socket;
-    World&                                   m_World;
-    PlayerRegistry&                          m_Players;
-    GameLoop&                                m_Game;
-    std::string                              m_Username;
-    std::optional<std::int32_t>              m_EntityId;  // 实体ID，每次进游戏都会分配
+    int             m_Socket;
+    World&          m_World;
+    PlayerRegistry& m_Players;
+    GameLoop&       m_Game;
+
+    std::optional<std::uint32_t> m_PendingTeleportId;  // 等待客户端确认的传送ID，开始时向客户端发送设置的值，只有客户端确认后才可以进行其他操作
+
+    std::string                 m_Username;
+    std::optional<std::int32_t> m_EntityId;  // 实体ID，每次进游戏都会分配
+    PlayerPose                  m_Pose;      // 从Game线程获取最新的位置
+    bool                        m_PlayerLoaded = false;
+    PlayerReplication           m_PlayerReplication;  // 其他玩家对当前客户端的同步状态
+
     std::shared_ptr<PlayWakeup>              m_Wakeup;
     std::shared_ptr<BlockUpdateSubscription> m_BlockUpdates;  // 订阅者,对`m_World`订阅更新，存有待更新的方块事件
-    bool                                     m_PlayerLoaded = false;
-    PlayerPose                               m_Pose;               // 最近的游戏线程结果，用于解码部分移动包。
-    std::optional<std::uint32_t>             m_PendingTeleportId;  // 等待客户端确认的传送 ID。
-    ChunkView                                m_View;               // 已发送区块和待发批次
+    ChunkView                                m_View;          // 已发送区块和待发批次
+    std::optional<PendingChunkBatch>         m_ChunkBatch;    // 当前区块批次发送的进度
 
     std::future<GameLoop::Result> m_GameResult;  // 当前连接领取游戏命令结果的凭证
-    bool                          m_ChangingView = false;
-    std::deque<DeferredPacket>    m_DeferredPackets;  // 每个连接自己的入站暂存队列
+    bool                          m_ChangingView  = false;
     std::size_t                   m_DeferredBytes = 0;
 
-    PlayOutbox                            m_Outbox;             // 普通 Play 包的待发队列，心跳、方块更新、玩家实体更新、区块卸载等包都进这里。
-    PlayOutbox                            m_ChunkOutbox;        // 当前区块批次的待发队列。单独使用这个队列，是为了让普通包不插进批次中间。
-    std::optional<PendingChunkBatch>      m_ChunkBatch;         // 当前区块批次发送的进度
-    PlayerReplication                     m_PlayerReplication;  // 其他玩家对当前客户端的同步状态
+    PlayOutbox                 m_Outbox;           // 普通 Play 包的待发队列，心跳、方块更新、玩家实体更新、区块卸载等包都进这里。
+    PlayOutbox                 m_ChunkOutbox;      // 当前区块批次的待发队列。当该队列有包时不更新普通 `m_Outbox` 队列避免插队。
+    std::deque<DeferredPacket> m_DeferredPackets;  // 每个连接自己的入站暂存队列
+
     std::chrono::steady_clock::time_point m_NextPlayerSync = std::chrono::steady_clock::time_point::min();
 };

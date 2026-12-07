@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <string_view>
 #include <vector>
 
 enum class BlockType : std::uint8_t;
@@ -22,6 +23,7 @@ std::vector<std::uint8_t> BuildUnloadChunkPayload(std::int32_t a_ChunkX, std::in
 std::vector<std::uint8_t> BuildChunkBatchStartPayload();
 std::vector<std::uint8_t> BuildChunkBatchFinishedPayload(std::uint32_t a_ChunkCount);
 std::vector<std::uint8_t> BuildKeepAlivePayload(std::uint64_t a_Id);
+std::vector<std::uint8_t> BuildPlayDisconnectPayload(std::string_view a_Reason);
 std::vector<std::uint8_t> BuildBlockUpdatePayload(BlockPosition a_Position, BlockType a_Block);
 std::vector<std::uint8_t> BuildInventorySlotPayload(std::size_t a_Slot, BlockType a_Block);
 std::vector<std::uint8_t> BuildSelectedSlotPayload(std::size_t a_Slot);

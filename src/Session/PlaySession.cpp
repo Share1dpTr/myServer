@@ -5,6 +5,7 @@
 #include "../Protocol/CreativeInventoryDecoder.h"
 #include "../Protocol/PacketDecoding.h"
 #include "../Protocol/PacketReader.h"
+#include "../Protocol/PacketWriter.h"
 #include "../Protocol/PlayPacketEncoder.h"
 #include "../Protocol/PlayerActionDecoder.h"
 #include "../Protocol/PlayerMovementDecoder.h"
@@ -39,6 +40,7 @@ constexpr std::uint32_t InitialTeleportId = 1;
 using Clock                                    = std::chrono::steady_clock;
 constexpr auto        KeepAliveInterval        = std::chrono::seconds(15);
 constexpr auto        KeepAliveResponseTimeout = std::chrono::seconds(30);
+constexpr auto        PlayIdleTimeout          = std::chrono::seconds(30);
 constexpr auto        PlayPacketReadTimeout    = std::chrono::seconds(5);
 constexpr auto        PlayerSyncInterval       = std::chrono::milliseconds(50);
 constexpr std::size_t MaxDeferredPackets       = 128;
@@ -77,7 +79,12 @@ class PlaySession::PlayWakeup final : public BlockUpdateSubscription::Wakeup {
 
 PlaySession::PlaySession(int a_Socket, World& a_World, PlayerRegistry& a_Players, GameLoop& a_Game, PlayerProfile a_Profile)
     : m_Socket(a_Socket), m_World(a_World), m_Players(a_Players), m_Game(a_Game), m_Username(a_Profile.Username) {
-    m_EntityId = m_Game.Join(std::move(a_Profile));
+    m_EntityId = m_Game.Join(a_Profile);
+    if (!m_EntityId) {
+        const auto Reason =
+            m_Players.IsRegistered(a_Profile) ? "A player with this identity is already logged in." : "The server could not admit this player.";
+        (void)PacketWriter::Send(m_Socket, Protocol774::BuildPlayDisconnectPayload(Reason));
+    }
 }
 
 PlaySession::~PlaySession() {
@@ -96,7 +103,10 @@ bool PlaySession::CheckPlayReadDeadlines(Clock::time_point a_Now, Clock::time_po
 // 定时发包，每轮检测心跳和下一批次区块是否可以发送，如果条件满足就在 `m_ChunkBatch` 构造一批新的可发送区块队列
 bool PlaySession::QueueDuePlayPackets(Clock::time_point a_Now, KeepAliveState& a_KeepAlive) {
     if (a_Now >= a_KeepAlive.Deadline) {
-        if (a_KeepAlive.PendingId != std::nullopt) { return false; }  // 超时
+        if (a_KeepAlive.PendingId != std::nullopt) {
+            std::cerr << "Play keep-alive timed out for " << m_Username << '\n';
+            return false;
+        }
 
         const auto Id = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(a_Now.time_since_epoch()).count());
         if (!m_Outbox.Enqueue(Protocol774::BuildKeepAlivePayload(Id), [&a_KeepAlive, Id] {
@@ -394,10 +404,15 @@ void PlaySession::RunPlayLoop() {
     KeepAliveState KeepAlive{Clock::now() + KeepAliveInterval, std::nullopt};
     PacketReader   Reader;
     auto           PacketDeadline = Clock::time_point::max();
+    auto           IdleDeadline   = Clock::now() + PlayIdleTimeout;
 
     // 检查超时 ->  尝试发送+领取Game执行结果 -> 没有待领取结果时 处理方块更新+处理玩法 -> 处理定时任务 -> 尝试读取新的包 -> 等待
 
     while (true) {
+        if (Clock::now() >= IdleDeadline) {
+            std::cerr << "Play connection inactive for " << m_Username << '\n';
+            return;
+        }
         if (!CheckPlayReadDeadlines(Clock::now(), PacketDeadline)) { return; }
 
         if (!FlushPlayOutput() || !CompleteGameCommand()) { return; }
@@ -425,10 +440,12 @@ void PlaySession::RunPlayLoop() {
         if (CanRead) {
             switch (Reader.Read(m_Socket, MSG_DONTWAIT)) {
                 case PacketReader::Result::Progress:
+                    IdleDeadline = Clock::now() + PlayIdleTimeout;
                     // 同一包的长度前缀和包体共用从首字节起算的截止时间。
                     if (PacketDeadline == Clock::time_point::max() /*从未发送过*/) { PacketDeadline = Clock::now() + PlayPacketReadTimeout; }
                     continue;
                 case PacketReader::Result::Complete: {
+                    IdleDeadline = Clock::now() + PlayIdleTimeout;
                     if (!CheckPlayReadDeadlines(Clock::now(), PacketDeadline)) { return; }
                     const auto Packet = Reader.TakePacket();
                     if (Packet == std::nullopt || !ReceivePlayPacket(Packet->Id, Packet->Payload, KeepAlive)) { return; }
@@ -444,19 +461,22 @@ void PlaySession::RunPlayLoop() {
         // 如果下一轮马上有事可做，就跳过下面的 poll()，直接回到循环开头。
         if ((!m_GameResult.valid() && !m_DeferredPackets.empty()) || (m_ChunkBatch && m_ChunkOutbox.Empty())) { continue; }
 
-        const auto WakeTime = NextPlayWakeTime(PacketDeadline, KeepAlive);
-        const auto Now      = Clock::now();
-        if (WakeTime <= Now) { continue; }
-        const auto Timeout =
-            WakeTime == Clock::time_point::max() ? -1 : static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(WakeTime - Now).count());
+        const auto WakeTime   = std::min(IdleDeadline, NextPlayWakeTime(PacketDeadline, KeepAlive));
+        const auto BeforePoll = Clock::now();
+        if (WakeTime <= BeforePoll) { continue; }
+        const auto Timeout = static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(WakeTime - BeforePoll).count());
 
         const bool HasOutput    = m_ChunkBatch ? !m_ChunkOutbox.Empty() : !m_Outbox.Empty();
-        const auto SocketEvents = static_cast<short>((CanRead ? POLLIN : 0) | (HasOutput ? POLLOUT : 0));
+        // 即使玩法包队列已满，也继续监听对端关闭发送方向（TCP FIN）。
+        const auto SocketEvents = static_cast<short>(POLLRDHUP | (CanRead ? POLLIN : 0) | (HasOutput ? POLLOUT : 0));
         pollfd     Events[]{{m_Socket, SocketEvents, 0}, {m_Wakeup->Fd(), POLLIN, 0}};
         const auto PollResult = poll(Events, 2, Timeout);
         if ((PollResult < 0) && (errno != EINTR)) { return; }
         if ((PollResult > 0) && (((Events[0].revents | Events[1].revents) & (POLLERR | POLLNVAL)) != 0)) { return; }
-        if (PollResult > 0 && !CanRead && (Events[0].revents & POLLHUP)) { return; }
+        if (PollResult > 0 && !CanRead && (Events[0].revents & (POLLRDHUP | POLLHUP))) {
+            std::cerr << "Play peer closed while reads were paused for " << m_Username << '\n';
+            return;
+        }
         if (PollResult > 0 && (Events[1].revents & POLLIN) && !m_Wakeup->Consume()) { return; }
     }
 }

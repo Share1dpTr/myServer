@@ -1,19 +1,33 @@
 #include "PlayerRegistry.h"
 
 #include <algorithm>
+#include <iostream>
 #include <limits>
 #include <utility>
 
 std::optional<std::int32_t> PlayerRegistry::Register(PlayerProfile a_Profile) {
     const std::lock_guard Lock(m_Mutex);
-    if ((m_NextEntityId > std::numeric_limits<std::int32_t>::max()) ||
-        std::ranges::any_of(m_Players, [&](const auto& a_Player) { return a_Player.second.Profile.Uuid == a_Profile.Uuid; })) {
+    if (m_NextEntityId > std::numeric_limits<std::int32_t>::max()) { return std::nullopt; }
+    if (HasMatchingIdentity(a_Profile)) {
+        std::cerr << "Rejected Play join for " << a_Profile.Username << ": player already registered\n";
         return std::nullopt;
     }
 
     const auto EntityId = static_cast<std::int32_t>(m_NextEntityId++);
     m_Players.emplace(EntityId, Entry{std::move(a_Profile), std::nullopt});
     return EntityId;
+}
+
+bool PlayerRegistry::IsRegistered(const PlayerProfile& a_Profile) const {
+    const std::lock_guard Lock(m_Mutex);
+    return HasMatchingIdentity(a_Profile);
+}
+
+bool PlayerRegistry::HasMatchingIdentity(const PlayerProfile& a_Profile) const {
+    return std::ranges::any_of(m_Players, [&](const auto& Player) {
+        const auto& Profile = Player.second.Profile;
+        return Profile.Uuid == a_Profile.Uuid || Profile.Username == a_Profile.Username;
+    });
 }
 
 void PlayerRegistry::Remove(std::int32_t a_EntityId) {

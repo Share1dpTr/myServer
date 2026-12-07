@@ -430,6 +430,12 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 self.assertEqual(count_online(), 0)
                 player.sendall(frame(b"\x00\x01") + frame(b"\x2b"))
                 expect_online(1)
+                for duplicate_uuid in (player_uuid, uuid.uuid4().bytes):
+                    with self._connect() as duplicate:
+                        self._enter_play(duplicate, "StatusPlayer", duplicate_uuid)
+                        reason = b"A player with this identity is already logged in."
+                        self.assertEqual(read_packet(duplicate), b"\x20\x08" + struct.pack(">H", len(reason)) + reason)
+                self.assertEqual(count_online(), 1)
                 player.shutdown(socket.SHUT_WR)
                 self.assertEqual(player.recv(1), b"")
             expect_online(0)
@@ -746,8 +752,8 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self.assertEqual(received, expected)
 
     def test_creative_break_updates_shared_world_and_acknowledges_client(self):
-        def load_test_chunk(connection, before_teleport=None):
-            self._enter_play(connection)
+        def load_test_chunk(connection, username, before_teleport=None):
+            self._enter_play(connection, username)
             login = read_packet(connection)
             self.assertEqual(login[0], PLAY_INITIALIZATION_PACKET_IDS[0])
             for expected_id in PLAY_INITIALIZATION_PACKET_IDS[1:]:
@@ -797,9 +803,9 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 connection.settimeout(3)
 
         with self._connect() as player, self._connect() as observer, self._connect() as late_observer:
-            original, block = load_test_chunk(player, lambda: check_action(player, (0, 63, 0), 0, 1, 9))
+            original, block = load_test_chunk(player, "Builder", lambda: check_action(player, (0, 63, 0), 0, 1, 9))
             self.assertEqual(surface_blocks(original), (768, 9, 9))
-            observer_original, _ = load_test_chunk(observer)
+            observer_original, _ = load_test_chunk(observer, "Observer")
             self.assertEqual(surface_blocks(observer_original), (768, 9, 9))
 
             target = (block, 63, block)
@@ -816,7 +822,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
             check_action(player, target, 0, 131, 0)  # An already empty block does not trigger a broadcast.
             expect_no_update(observer)
 
-            updated, _ = load_test_chunk(late_observer)
+            updated, _ = load_test_chunk(late_observer, "LateObserver")
             self.assertEqual(surface_blocks(updated), (767, 0, 9))
 
             observer.sendall(frame(b"\x1d" + struct.pack(">dddB", 0.5, 64.0, 0.5, 1)))
@@ -830,8 +836,8 @@ class ProtocolIntegrationTests(unittest.TestCase):
             expect_no_update(observer)  # The observer unloaded this chunk before the mutation.
 
     def test_creative_place_uses_selected_hotbar_slot_and_updates_shared_world(self):
-        def load_test_chunks(connection):
-            self._enter_play(connection)
+        def load_test_chunks(connection, username):
+            self._enter_play(connection, username)
             for _ in PLAY_INITIALIZATION_PACKET_IDS:
                 read_packet(connection)
             first_batch = self._read_chunk_batch(connection)
@@ -860,8 +866,8 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self.assertEqual(read_packet(connection), b"\x04" + encode_varint(sequence))
 
         with self._connect() as player, self._connect() as observer:
-            load_test_chunks(player)
-            load_test_chunks(observer)
+            load_test_chunks(player, "Builder")
+            load_test_chunks(observer, "Observer")
 
             clicked, target = (3279, 63, 7), (3279, 64, 7)
             dirt = b"\x01\x1c\x00\x00"  # One dirt item is enough for repeated creative placement.
@@ -911,7 +917,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 placed[pos] = state
 
             with self._connect() as late_observer:
-                data = extract_chunk_data(load_test_chunks(late_observer))
+                data = extract_chunk_data(load_test_chunks(late_observer, "LateObserver"))
                 # Seven uniform air sections, then terrain (3 single-byte palette IDs, 4 bits per block).
                 section = 7 * 6 + (2 + 1 + 1 + 3 + 256 * 8 + 2)
                 count, bits = struct.unpack_from(">HB", data, section)
@@ -1067,6 +1073,28 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 reconnected.sendall(frame(b"\x00\x01") + frame(b"\x2b"))
                 check_spawn(alex, new_id, "Steve", steve_uuid)
                 check_spawn(reconnected, alex_id, "Alex", alex_uuid)
+
+    def test_idle_play_session_releases_uuid_without_waiting_for_heartbeat_timeout(self):
+        player_uuid = uuid.uuid4().bytes
+        with self._connect() as idle:
+            self._enter_play(idle, "IdlePlayer", player_uuid)
+            initial_packets = [read_packet(idle) for _ in PLAY_INITIALIZATION_PACKET_IDS]
+            distance = play_view_distance(initial_packets[0])
+            remaining = (2 * distance + 1) ** 2
+            while remaining:
+                remaining -= len(self._read_chunk_batch(idle))
+                self._acknowledge_chunk_batch(idle, 64.0)
+
+            last_input = time.monotonic()
+            idle.settimeout(20)
+            self.assertEqual(read_packet(idle)[0], 0x2B)
+            idle.settimeout(max(0.1, last_input + 34 - time.monotonic()))
+            self.assertEqual(idle.recv(1), b"")
+            self.assertGreaterEqual(time.monotonic() - last_input, 28)
+
+            with self._connect() as reconnected:
+                self._enter_play(reconnected, "IdlePlayer", player_uuid)
+                self.assertEqual(read_packet(reconnected)[0], PLAY_INITIALIZATION_PACKET_IDS[0])
 
     def test_missing_chunk_batch_acknowledgment_times_out_despite_keep_alive_reply(self):
         with self._connect() as connection:

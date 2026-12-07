@@ -37,7 +37,7 @@ class PlayerRegistry {
      *
      * 实体 ID 从 1 开始单调分配，已分配的 ID 不会复用。新注册玩家暂不公开
      * 位置，只有调用 `PublishState` 后才可能出现在其他连接的快照中。
-     * 同一 UUID 同时只能存在一个注册项。
+     * 同一 UUID 或用户名同时只能存在一个注册项。
      *
      * @param a_Profile 玩家 UUID 和用户名。
      * @return 成功时返回新实体 ID；UUID 已注册或实体 ID 已耗尽时返回
@@ -45,6 +45,8 @@ class PlayerRegistry {
      * @note 该函数由 `m_Mutex` 保护，可从多个连接线程调用。
      */
     std::optional<std::int32_t> Register(PlayerProfile a_Profile);
+
+    [[nodiscard]] bool IsRegistered(const PlayerProfile& a_Profile) const;
 
     /**
      * @brief 从注册表移除玩家并释放其身份。
@@ -90,6 +92,9 @@ class PlayerRegistry {
     [[nodiscard]] std::size_t OnlineCount() const;
 
    private:
+    // 调用方持有 m_Mutex。
+    bool HasMatchingIdentity(const PlayerProfile& a_Profile) const;
+
     struct Entry {
         PlayerProfile             Profile;
         std::optional<PlayerPose> Pose;  // 玩家完成传送并加载世界后才公开位置。

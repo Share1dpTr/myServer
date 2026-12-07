@@ -21,6 +21,7 @@ constexpr std::uint32_t ClientboundBlockChangedAck    = 0x04;
 constexpr std::uint32_t ClientboundBlockUpdate        = 0x08;
 constexpr std::uint32_t ClientboundChunkBatchFinished = 0x0b;
 constexpr std::uint32_t ClientboundChunkBatchStart    = 0x0c;
+constexpr std::uint32_t ClientboundDisconnect         = 0x20;
 constexpr std::uint32_t ClientboundUnloadChunk        = 0x25;
 constexpr std::uint32_t ClientboundGameEvent          = 0x26;
 constexpr std::uint32_t ClientboundKeepAlive          = 0x2b;
@@ -39,6 +40,15 @@ constexpr std::uint8_t CreativeAbilities                   = 0x01 | 0x04 | 0x08;
 }  // namespace
 
 namespace Protocol774 {
+
+std::vector<std::uint8_t> BuildPlayDisconnectPayload(std::string_view a_Reason) {
+    std::vector<std::uint8_t> Payload;
+    AppendVarInt(Payload, ClientboundDisconnect);
+    AppendByte(Payload, 8);  // 无根名称的 NBT 字符串。此处调用方只传入短 ASCII 文本。
+    PacketEncoding::AppendUInt16(Payload, static_cast<std::uint16_t>(a_Reason.size()));
+    Payload.insert(Payload.end(), a_Reason.begin(), a_Reason.end());
+    return Payload;
+}
 
 std::vector<std::uint8_t> BuildPlayLoginPayload(std::int32_t a_EntityId, std::uint32_t a_ViewDistance) {
     std::vector<std::uint8_t> Payload;

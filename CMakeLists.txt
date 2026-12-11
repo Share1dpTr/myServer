@@ -8,6 +8,7 @@ add_executable(myServer
 	src/Session/ConfigurationData.cpp
 	src/Game/BlockInteraction.cpp
 	src/Game/GameLoop.cpp
+	src/Game/PlayerStateStorage.cpp
 	src/Game/PlayerRegistry.cpp
 	src/Session/Connection.cpp
 	src/Session/ChunkBatchScheduler.cpp
@@ -46,6 +47,7 @@ if(BUILD_TESTING)
 		tests/WorldTests.cpp
 		src/Game/BlockInteraction.cpp
 		src/Game/GameLoop.cpp
+		src/Game/PlayerStateStorage.cpp
 		src/Game/PlayerRegistry.cpp
 		src/World/BlockUpdateSubscription.cpp
 		src/World/ChunkData.cpp

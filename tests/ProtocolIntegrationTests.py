@@ -273,6 +273,111 @@ class ProtocolIntegrationTests(unittest.TestCase):
             block_action(player, 2, (0, 64, -1603), 3, 14842)
             block_action(player, 2, (0, 63, -1603), 4, 9)
 
+    def test_player_position_and_initial_view_survive_reconnect_and_restart(self):
+        player_uuid = uuid.uuid4().bytes
+        spawn = (0.5, 64.0, 0.5)
+        destination = (-0.5, 71.125, -1601.5)
+        destination_chunk = (-1, -101)
+
+        def view_packet(center):
+            return b"\x5c" + b"".join(encode_varint(value & 0xFFFFFFFF) for value in center)
+
+        def enter_at(connection, username, identity, position, center):
+            self._enter_play(connection, username, identity)
+            packets = [read_packet(connection) for _ in PLAY_INITIALIZATION_PACKET_IDS]
+            self.assertEqual([packet[0] for packet in packets], PLAY_INITIALIZATION_PACKET_IDS)
+            teleport_id, offset = decode_varint(packets[2], 1)
+            self.assertEqual(struct.unpack_from(">ddd", packets[2], offset), position)
+            self.assertEqual(packets[-1], view_packet(center))
+            chunks = [struct.unpack_from(">ii", packet, 1) for packet in self._read_chunk_batch(connection)]
+            self.assertEqual(chunks[0], center)
+            self.assertLessEqual(set(chunks), visible_chunks(center, play_view_distance(packets[0])))
+            return teleport_id, len(chunks)
+
+        with self._connect() as player:
+            teleport_id, chunk_count = enter_at(player, "PositionPlayer", player_uuid, spawn, (0, 0))
+            player.sendall(frame(b"\x00" + encode_varint(teleport_id)) + frame(b"\x1d" + struct.pack(">dddB", *destination, 0)))
+            self.assertEqual(read_packet(player), view_packet(destination_chunk))
+            for _ in range(chunk_count):
+                self.assertEqual(read_packet(player)[0], 0x25)
+            player.shutdown(socket.SHUT_WR)
+            self.assertEqual(player.recv(1), b"")
+
+        # Leave is queued before the first socket closes, so the next Join sees its save.
+        with self._connect() as player:
+            enter_at(player, "PositionPlayer", player_uuid, destination, destination_chunk)
+
+        cls = type(self)
+        cls.server.terminate()
+        cls.server.communicate(timeout=3)
+        cls._start_server()
+        with self._connect() as player, self._connect() as newcomer:
+            enter_at(player, "RenamedPlayer", player_uuid, destination, destination_chunk)
+            enter_at(newcomer, "PositionPlayer", uuid.uuid4().bytes, spawn, (0, 0))
+
+    def test_player_saves_facing_and_hotbar_without_moving(self):
+        identity = uuid.uuid4().bytes
+        dirt = b"\x01\x1c\x00\x00"
+        grass = b"\x01\x1b\x00\x00"
+        support = pack_block_position(3, 63, 3)
+        target = pack_block_position(3, 64, 3)
+        facing = (90.25, -30.5)
+
+        def enter(connection, angles, hotbar_packets=()):
+            self._enter_play(connection, "SavedHotbar", identity)
+            packets = [read_packet(connection) for _ in PLAY_INITIALIZATION_PACKET_IDS]
+            self.assertEqual([packet[0] for packet in packets], PLAY_INITIALIZATION_PACKET_IDS)
+            teleport_id, offset = decode_varint(packets[2], 1)
+            self.assertEqual(struct.unpack_from(">ddd", packets[2], offset), (0.5, 64.0, 0.5))
+            self.assertEqual(struct.unpack_from(">ff", packets[2], offset + 48), angles)
+            for expected in hotbar_packets:
+                self.assertEqual(read_packet(connection), expected)
+            self._read_chunk_batch(connection)
+            connection.sendall(frame(b"\x00" + encode_varint(teleport_id)))
+
+        def leave_after_commands(connection):
+            # The block acknowledgment confirms the earlier commands were processed.
+            connection.sendall(frame(b"\x28\x02" + support + b"\x01\x01"))
+            self.assertEqual(read_packet(connection), b"\x08" + support + b"\x09")
+            self.assertEqual(read_packet(connection), b"\x04\x01")
+            connection.shutdown(socket.SHUT_WR)
+            self.assertEqual(connection.recv(1), b"")
+
+        with self._connect() as player:
+            enter(player, (0.0, 0.0))
+            player.sendall(frame(b"\x1f" + struct.pack(">ffB", *facing, 1)))
+            leave_after_commands(player)
+
+        with self._connect() as player:
+            enter(player, facing)
+            player.sendall(
+                frame(b"\x37\x00\x24" + grass)
+                + frame(b"\x37\x00\x25\x01\x01\x01\x00\x01\x01\x40")  # Untracked item with a component.
+                + frame(b"\x37\x00\x2c" + dirt)
+                + frame(b"\x34\x00\x08")
+            )
+            leave_after_commands(player)
+
+        hotbar_packets = (b"\x6a\x00" + grass, b"\x6a\x08" + dirt, b"\x67\x08")
+        # Joining again waits behind the queued save before the server is stopped.
+        with self._connect() as player:
+            enter(player, facing, hotbar_packets)
+
+        cls = type(self)
+        cls.server.terminate()
+        cls.server.communicate(timeout=3)
+        cls._start_server()
+        with self._connect() as player:
+            enter(player, facing, hotbar_packets)
+            # The restored selected slot also drives placement on the server.
+            player.sendall(frame(b"\x3f\x00" + support + b"\x01" + struct.pack(">fffBB", 0.5, 0.5, 0.5, 0, 0) + b"\x02"))
+            self.assertEqual(read_packet(player), b"\x08" + support + b"\x09")
+            self.assertEqual(read_packet(player), b"\x08" + target + b"\x0a")
+            self.assertEqual(read_packet(player), b"\x04\x02")
+            player.sendall(frame(b"\x28\x00" + target + b"\x01\x03"))
+            self.assertEqual(read_packet(player), b"\x08" + target + b"\x00")
+            self.assertEqual(read_packet(player), b"\x04\x03")
+
     @classmethod
     def tearDownClass(cls):
         cls.server.terminate()
@@ -984,12 +1089,14 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 self.assertEqual(read_packet(observer), b"\x04" + encode_varint(sequence + 1))
 
     def test_players_spawn_move_and_despawn_in_each_others_view(self):
-        def enter_world(connection, name, player_uuid):
+        def enter_world(connection, name, player_uuid, hotbar_packets=()):
             self._enter_play(connection, name, player_uuid)
             init = [read_packet(connection) for _ in PLAY_INITIALIZATION_PACKET_IDS]
             self.assertEqual([packet[0] for packet in init], PLAY_INITIALIZATION_PACKET_IDS)
             entity_id, = struct.unpack_from(">i", init[0], 1)
             distance = play_view_distance(init[0])
+            for expected in hotbar_packets:
+                self.assertEqual(read_packet(connection), expected)
             chunks = {struct.unpack_from(">ii", packet, 1) for packet in self._read_chunk_batch(connection)}
             return entity_id, distance, chunks
 
@@ -1077,10 +1184,11 @@ class ProtocolIntegrationTests(unittest.TestCase):
             steve.shutdown(socket.SHUT_WR)
             check_despawn(alex, steve_id, steve_uuid)
             with self._connect() as reconnected:
-                new_id, _, _ = enter_world(reconnected, "Steve", steve_uuid)
+                hotbar_packets = (b"\x6a\x00" + dirt, b"\x6a\x01" + dirt, b"\x6a\x02" + grass, b"\x67\x02")
+                new_id, _, _ = enter_world(reconnected, "Steve", steve_uuid, hotbar_packets)
                 self.assertNotEqual(new_id, steve_id)
                 reconnected.sendall(frame(b"\x00\x01") + frame(b"\x2b"))
-                check_spawn(alex, new_id, "Steve", steve_uuid)
+                check_spawn(alex, new_id, "Steve", steve_uuid, x=2.5, angles=b"\x20\x40\x40", stack=grass)
                 check_spawn(reconnected, alex_id, "Alex", alex_uuid)
 
     def test_idle_play_session_releases_uuid_without_waiting_for_heartbeat_timeout(self):

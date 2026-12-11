@@ -6,7 +6,6 @@
 
 namespace {
 
-constexpr double       MaxHorizontalPosition   = 30'000'000.0;
 constexpr std::uint8_t OnGroundFlag            = 0x01;
 constexpr std::uint8_t HorizontalCollisionFlag = 0x02;
 
@@ -23,9 +22,7 @@ std::optional<PlayerPose> DecodePlayerMovement(std::uint32_t a_PacketId, std::sp
 
     if (HasPosition) {
         if (!PacketDecoding::ReadFloat64(a_Payload, Offset, a_Pose.X) || !PacketDecoding::ReadFloat64(a_Payload, Offset, a_Pose.Y) ||
-            !PacketDecoding::ReadFloat64(a_Payload, Offset, a_Pose.Z) || !std::isfinite(a_Pose.X) || !std::isfinite(a_Pose.Y) ||
-            !std::isfinite(a_Pose.Z) ||
-            (std::abs(a_Pose.X) > MaxHorizontalPosition) || (std::abs(a_Pose.Z) > MaxHorizontalPosition)) {
+            !PacketDecoding::ReadFloat64(a_Payload, Offset, a_Pose.Z) || !a_Pose.HasValidPosition()) {
             return std::nullopt;
         }
     }

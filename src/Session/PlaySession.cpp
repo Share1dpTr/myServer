@@ -78,8 +78,11 @@ class PlaySession::PlayWakeup final : public BlockUpdateSubscription::Wakeup {
 
 PlaySession::PlaySession(int a_Socket, World& a_World, PlayerRegistry& a_Players, GameLoop& a_Game, PlayerProfile a_Profile)
     : m_Socket(a_Socket), m_World(a_World), m_Players(a_Players), m_Game(a_Game), m_Username(a_Profile.Username) {
-    m_EntityId = m_Game.Join(a_Profile);
-    if (!m_EntityId) {
+    if (const auto Joined = m_Game.Join(a_Profile)) {
+        m_EntityId = Joined->EntityId;
+        m_Pose     = Joined->Pose;
+        m_InitialHotbar = Joined->Hotbar;
+    } else {
         const auto Reason =
             m_Players.IsRegistered(a_Profile) ? "A player with this identity is already logged in." : "The server could not admit this player.";
         (void)PacketWriter::Send(m_Socket, Protocol774::BuildPlayDisconnectPayload(Reason));
@@ -144,19 +147,28 @@ void PlaySession::Run() {
         return;
     }
     m_BlockUpdates = std::make_shared<BlockUpdateSubscription>(m_World, m_Wakeup);
-    if (!SendPlayInitialization() || !UpdateChunkView(FlatWorld::SpawnChunk)) { return; }
+    if (!SendPlayInitialization()) { return; }
     RunPlayLoop();
 }
 
 bool PlaySession::SendPlayInitialization() {
-    m_Pose              = GameLoop::SpawnPose();
     m_PendingTeleportId = InitialTeleportId;
 
-    return m_Outbox.Enqueue(Protocol774::BuildPlayLoginPayload(*m_EntityId, static_cast<std::uint32_t>(ChunkView::ViewDistance))) &&
-           m_Outbox.Enqueue(Protocol774::BuildCreativeAbilitiesPayload()) &&
-           m_Outbox.Enqueue(Protocol774::BuildPlayerPositionPayload(*m_PendingTeleportId, m_Pose.X, m_Pose.Y, m_Pose.Z)) &&
-           m_Outbox.Enqueue(Protocol774::BuildSpawnPositionPayload(FlatWorld::SpawnX, FlatWorld::SpawnY, FlatWorld::SpawnZ)) &&
-           m_Outbox.Enqueue(Protocol774::BuildStartWaitingForLevelChunksPayload());
+    if (!m_Outbox.Enqueue(Protocol774::BuildPlayLoginPayload(*m_EntityId, static_cast<std::uint32_t>(ChunkView::ViewDistance))) ||
+        !m_Outbox.Enqueue(Protocol774::BuildCreativeAbilitiesPayload()) ||
+        !m_Outbox.Enqueue(Protocol774::BuildPlayerPositionPayload(*m_PendingTeleportId, m_Pose)) ||
+        !m_Outbox.Enqueue(Protocol774::BuildSpawnPositionPayload(FlatWorld::SpawnX, FlatWorld::SpawnY, FlatWorld::SpawnZ)) ||
+        !m_Outbox.Enqueue(Protocol774::BuildStartWaitingForLevelChunksPayload()) ||
+        !UpdateChunkView(ChunkFromPosition(m_Pose.X, m_Pose.Z))) {
+        return false;
+    }
+
+    // 新进入世界的客户端默认快捷栏为空、选中第 0 格。
+    for (std::size_t Slot = 0; Slot < m_InitialHotbar.Items.size(); ++Slot) {
+        const auto Block = m_InitialHotbar.Items[Slot].Block;
+        if (Block != BlockType::Air && !m_Outbox.Enqueue(Protocol774::BuildInventorySlotPayload(Slot, Block))) { return false; }
+    }
+    return m_InitialHotbar.SelectedSlot == 0 || m_Outbox.Enqueue(Protocol774::BuildSelectedSlotPayload(m_InitialHotbar.SelectedSlot));
 }
 
 bool PlaySession::UpdateChunkView(ChunkCoordinates a_Center) {

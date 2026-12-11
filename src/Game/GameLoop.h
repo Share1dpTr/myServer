@@ -2,10 +2,11 @@
 
 #include "../World/BlockPosition.h"
 #include "PlayerRegistry.h"
+#include "PlayerStateStorage.h"
 
 #include <array>
-#include <cstddef>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -62,20 +63,28 @@ class GameLoop {
         std::optional<std::uint32_t>             Sequence;  // 客户端发来的方块操作序号
     };
 
-    GameLoop(std::shared_ptr<World> a_World, std::shared_ptr<PlayerRegistry> a_Players);
+    struct JoinedPlayer {
+        std::int32_t   EntityId;
+        PlayerPose     Pose;
+        CreativeHotbar Hotbar;
+    };
+
+    GameLoop(std::shared_ptr<World>            a_World,
+             std::shared_ptr<PlayerRegistry>   a_Players,
+             std::optional<PlayerStateStorage> a_PlayerStorage = std::nullopt);
     ~GameLoop() = default;
 
-    static PlayerPose SpawnPose();
-
-    std::optional<std::int32_t>       Join(PlayerProfile a_Profile);
+    std::optional<JoinedPlayer>       Join(PlayerProfile a_Profile);
     void                              Leave(std::int32_t a_EntityId);
     [[nodiscard]] std::future<Result> Submit(std::int32_t a_EntityId, Command a_Command, std::function<void()> a_Wakeup);
 
    private:
     struct Player {
+        PlayerUuid     Uuid;
         PlayerPose     Pose;
         CreativeHotbar Hotbar;
-        bool           Ready = false;
+        bool           Ready       = false;
+        bool           SaveChanged = false;
     };
 
     bool   Enqueue(std::function<void()> a_Job, bool a_Cleanup = false);
@@ -84,7 +93,8 @@ class GameLoop {
 
     std::shared_ptr<World>                   m_World;    // 共享的世界对象
     std::shared_ptr<PlayerRegistry>          m_Players;  // 共享的玩家注册表
-    std::unordered_map<std::int32_t, Player> m_State;    // 本线程维护的玩家状态表
+    std::optional<PlayerStateStorage>        m_PlayerStorage;
+    std::unordered_map<std::int32_t, Player> m_State;  // 本线程维护的玩家状态表
     std::mutex                               m_Mutex;
     std::deque<std::function<void()>>        m_Jobs;
     std::condition_variable_any              m_JobAvailable;

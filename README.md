@@ -53,6 +53,14 @@ air. The server applies those edits over the flat terrain on restart. A block
 change is saved before it is applied in memory. Use one server process per
 world directory.
 
+On disconnect, changed player state is saved by UUID in
+`players/<uuid>.player` under the selected world directory. On reconnect,
+the server restores position, facing direction, the selected hotbar slot,
+and supported creative hotbar blocks. New players start at the world spawn.
+The server tracks block types, not stack counts or custom components;
+untracked items and the rest of the inventory are not saved.
+This server is offline-mode, so the UUID is not authenticated.
+
 For a live connection test, first start the server, then start the capture helper
 before connecting a client:
 

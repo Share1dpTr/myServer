@@ -99,18 +99,18 @@ std::vector<std::uint8_t> BuildSpawnPositionPayload(std::int32_t a_X, std::int32
     return Payload;
 }
 
-std::vector<std::uint8_t> BuildPlayerPositionPayload(std::uint32_t a_TeleportId, double a_X, double a_Y, double a_Z) {
+std::vector<std::uint8_t> BuildPlayerPositionPayload(std::uint32_t a_TeleportId, const PlayerPose& a_Pose) {
     std::vector<std::uint8_t> Payload;
     AppendVarInt(Payload, ClientboundPosition);  // 数据包 ID：同步玩家位置。
     AppendVarInt(Payload, a_TeleportId);          // 玩家传送确认 ID。
-    AppendFloat64(Payload, a_X);
-    AppendFloat64(Payload, a_Y);
-    AppendFloat64(Payload, a_Z);
+    AppendFloat64(Payload, a_Pose.X);
+    AppendFloat64(Payload, a_Pose.Y);
+    AppendFloat64(Payload, a_Pose.Z);
     AppendFloat64(Payload, 0.0);   // X 方向速度增量。
     AppendFloat64(Payload, 0.0);   // Y 方向速度增量。
     AppendFloat64(Payload, 0.0);   // Z 方向速度增量。
-    AppendFloat32(Payload, 0.0F);  // 玩家朝向 Yaw。
-    AppendFloat32(Payload, 0.0F);  // 玩家朝向 Pitch。
+    AppendFloat32(Payload, a_Pose.Yaw);
+    AppendFloat32(Payload, a_Pose.Pitch);
     AppendInt32(Payload, 0);       // 相对坐标标志位；0 表示位置、朝向均使用绝对值。
     return Payload;
 }

@@ -6,6 +6,8 @@
 #include "BlockInteraction.h"
 
 #include <chrono>
+#include <exception>
+#include <iostream>
 #include <type_traits>
 #include <utility>
 
@@ -13,14 +15,18 @@ namespace {
 using Clock                         = std::chrono::steady_clock;
 constexpr auto        TickInterval  = std::chrono::milliseconds(50);
 constexpr std::size_t MaxQueuedJobs = 4096;
-}  // namespace
 
-GameLoop::GameLoop(std::shared_ptr<World> a_World, std::shared_ptr<PlayerRegistry> a_Players)
-    : m_World(std::move(a_World)), m_Players(std::move(a_Players)), m_Thread([this](std::stop_token Stop) { Run(Stop); }) {}
-
-PlayerPose GameLoop::SpawnPose() {
+PlayerPose SpawnPose() {
     return {FlatWorld::SpawnX + 0.5, FlatWorld::SpawnY, FlatWorld::SpawnZ + 0.5};
 }
+
+}  // namespace
+
+GameLoop::GameLoop(std::shared_ptr<World> a_World, std::shared_ptr<PlayerRegistry> a_Players, std::optional<PlayerStateStorage> a_PlayerStorage)
+    : m_World(std::move(a_World)),
+      m_Players(std::move(a_Players)),
+      m_PlayerStorage(std::move(a_PlayerStorage)),
+      m_Thread([this](std::stop_token Stop) { Run(Stop); }) {}
 
 bool GameLoop::Enqueue(std::function<void()> a_Job, bool a_Cleanup) {
     {
@@ -33,12 +39,22 @@ bool GameLoop::Enqueue(std::function<void()> a_Job, bool a_Cleanup) {
 }
 
 // 玩家加入时创建ID
-std::optional<std::int32_t> GameLoop::Join(PlayerProfile a_Profile) {
-    auto Job    = std::make_shared<std::packaged_task<std::optional<std::int32_t>()>>([this, Profile = std::move(a_Profile)]() mutable {
-        const auto Id = m_Players->Register(std::move(Profile));
-        if (Id != std::nullopt) { m_State.emplace(*Id, Player{SpawnPose(), {}}); }
-        return Id;
-    });
+std::optional<GameLoop::JoinedPlayer> GameLoop::Join(PlayerProfile a_Profile) {
+    auto Job = std::make_shared<std::packaged_task<std::optional<JoinedPlayer>()>>(
+        [this, Profile = std::move(a_Profile)]() mutable -> std::optional<JoinedPlayer> {
+            const auto Uuid = Profile.Uuid;
+            const auto Id   = m_Players->Register(std::move(Profile));
+            if (Id == std::nullopt) { return std::nullopt; }
+
+            PlayerStateStorage::State State{SpawnPose(), {}};
+            if (m_PlayerStorage != std::nullopt) {
+                try {
+                    State = m_PlayerStorage->Load(Uuid).value_or(State);
+                } catch (const std::exception& Error) { std::cerr << "Could not restore player save; using defaults: " << Error.what() << '\n'; }
+            }
+            m_State.emplace(*Id, Player{Uuid, State.Pose, State.Hotbar});
+            return JoinedPlayer{*Id, State.Pose, State.Hotbar};
+        });
     auto Result = Job->get_future();
     if (!Enqueue([Job] { (*Job)(); })) { return std::nullopt; }
     return Result.get();
@@ -47,7 +63,15 @@ std::optional<std::int32_t> GameLoop::Join(PlayerProfile a_Profile) {
 void GameLoop::Leave(std::int32_t a_EntityId) {
     Enqueue(
         [this, a_EntityId] {
-            m_State.erase(a_EntityId);
+            const auto Entry = m_State.find(a_EntityId);
+            if (Entry == m_State.end()) { return; }
+            const auto& Player = Entry->second;
+            if (m_PlayerStorage && Player.SaveChanged) {
+                try {
+                    m_PlayerStorage->Save(Player.Uuid, Player.Pose, Player.Hotbar);
+                } catch (const std::exception& Error) { std::cerr << "Could not save player state: " << Error.what() << '\n'; }
+            }
+            m_State.erase(Entry);
             m_Players->Remove(a_EntityId);
         },
         true);
@@ -103,17 +127,22 @@ GameLoop::Result GameLoop::Execute(std::int32_t a_EntityId, const Command& a_Com
             if constexpr (std::is_same_v<Type, Ready>) {
                 Player.Ready = true;
             } else if constexpr (std::is_same_v<Type, Move>) {
+                Player.SaveChanged |= Player.Pose.X != Command.Pose.X || Player.Pose.Y != Command.Pose.Y || Player.Pose.Z != Command.Pose.Z ||
+                                      Player.Pose.Yaw != Command.Pose.Yaw || Player.Pose.Pitch != Command.Pose.Pitch;
                 Player.Pose = Command.Pose;
                 Output.Pose = Player.Pose;
             } else if constexpr (std::is_same_v<Type, SelectSlot>) {
+                Player.SaveChanged |= Player.Hotbar.SelectedSlot != Command.Slot;
                 Player.Hotbar.SelectedSlot = Command.Slot;
             } else if constexpr (std::is_same_v<Type, SetSlot>) {
+                Player.SaveChanged |= Player.Hotbar.Items[Command.Slot].Block != Command.Item.Block;
                 Player.Hotbar.Items[Command.Slot] = Command.Item;
             } else if constexpr (std::is_same_v<Type, PickBlock>) {
                 const auto Item = BlockInteraction::PickBlockInCreative(*m_World, Player.Pose, Command.Position);
                 if (Item.Block == BlockType::Air) { return; }
-                const auto Slot            = Player.Hotbar.SlotForPick(Item);
-                Output.Picked              = SlotChange{Slot, Item, Player.Hotbar.Items[Slot] != Item};
+                const auto Slot = Player.Hotbar.SlotForPick(Item);
+                Output.Picked   = SlotChange{Slot, Item, Player.Hotbar.Items[Slot] != Item};
+                Player.SaveChanged |= Output.Picked->Changed || Player.Hotbar.SelectedSlot != Slot;
                 Player.Hotbar.Items[Slot]  = Item;
                 Player.Hotbar.SelectedSlot = Slot;
             } else if constexpr (std::is_same_v<Type, BlockAction>) {

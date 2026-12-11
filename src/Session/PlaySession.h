@@ -135,6 +135,7 @@ class PlaySession {
     std::string                 m_Username;
     std::optional<std::int32_t> m_EntityId;  // 实体ID，每次进游戏都会分配
     PlayerPose                  m_Pose;      // 从Game线程获取最新的位置
+    CreativeHotbar              m_InitialHotbar;
     bool                        m_PlayerLoaded = false;
     PlayerReplication           m_PlayerReplication;  // 其他玩家对当前客户端的同步状态
 

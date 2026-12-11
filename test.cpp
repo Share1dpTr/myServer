@@ -1,44 +1,35 @@
+#include <algorithm>
+#include <cstring>
 #include <iostream>
-#include <memory>
-
-class T {
+template <typename T>
+class vector {
    public:
-    int  _a;
-    int* _b;
+    vector(int size = 0) : p(0), m_size(size) { m_v = new T[size]; }
+    ~vector() { delete[] m_v; }
 
-    T(int a, int* b) : _a(a), _b(b) { int __ = 0; }
-
-    T(const T& other) noexcept : _a(other._a), _b(other._b) { std::cout << "1\n"; }
-
-    T(T&& other) noexcept : _a(other._a), _b(other._b) { std::cout << "2\n"; }
-
-    T& operator=(const T& other) noexcept {
-        _a = other._a;
-        _b = other._b;
-        return *this;
+    void push_back(T val) {
+        if (p >= m_size) { expand(); }
+        m_v[p] = val;
+        ++p;
     }
 
-    T& operator=(T&& other) noexcept {
-        _a = other._a;
-        _b = other._b;
-        return *this;
+    void expand() { reserve(m_size == 0 ? 1 : m_size * 2); }
+
+    void reserve(int new_size) {
+        if (new_size <= m_size) { return; }
+        auto new_v = new T[new_size];
+        std::move(m_v, m_v + p, new_v);
+        delete[] m_v;
+        m_v    = new_v;
+        m_size = new_size;
     }
 
-    ~T() noexcept {}
+   private:
+    T*  m_v;
+    int p;
+    int m_size;
 };
 
-void f(T t) {}
-
 int main() {
-    T test{1, nullptr};
-    T _test{1, nullptr};
-    // f(test);
-
-    T   test1(test);
-    T   test2(std::move(test));
-    T&  test3(_test);
-    // T& test4(std::move(test));
-    // T&& test5(_test);
-    T&& test6(std::move(_test));
     return 0;
 }

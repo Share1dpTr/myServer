@@ -130,7 +130,7 @@ int Server::Run() {
     if (!StartListening()) { return 1; }
 
     const auto Players = std::make_shared<PlayerRegistry>();
-    const auto Game = std::make_shared<GameLoop>(SharedWorld, Players);
+    const auto Game = std::make_shared<GameLoop>(SharedWorld, Players, PlayerStateStorage(m_WorldDirectory));
     std::cout << Connection::VersionName << " listening on port " << m_Port << '\n';
     while (true) {
         const int ClientSocket = accept(m_Listener, nullptr, nullptr);

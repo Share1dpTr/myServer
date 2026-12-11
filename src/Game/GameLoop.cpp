@@ -135,15 +135,17 @@ GameLoop::Result GameLoop::Execute(std::int32_t a_EntityId, const Command& a_Com
                 Player.SaveChanged |= Player.Hotbar.SelectedSlot != Command.Slot;
                 Player.Hotbar.SelectedSlot = Command.Slot;
             } else if constexpr (std::is_same_v<Type, SetSlot>) {
-                Player.SaveChanged |= Player.Hotbar.Items[Command.Slot].Block != Command.Item.Block;
+                Player.SaveChanged |= Player.Hotbar.Items[Command.Slot] != Command.Item;
                 Player.Hotbar.Items[Command.Slot] = Command.Item;
             } else if constexpr (std::is_same_v<Type, PickBlock>) {
                 const auto Item = BlockInteraction::PickBlockInCreative(*m_World, Player.Pose, Command.Position);
                 if (Item.Block == BlockType::Air) { return; }
                 const auto Slot = Player.Hotbar.SlotForPick(Item);
-                Output.Picked   = SlotChange{Slot, Item, Player.Hotbar.Items[Slot] != Item};
+                auto& Stack = Player.Hotbar.Items[Slot];
+                const bool Changed = Stack.Block != Item.Block;
+                if (Changed) { Stack = Item; }
+                Output.Picked = SlotChange{Slot, Stack, Changed};
                 Player.SaveChanged |= Output.Picked->Changed || Player.Hotbar.SelectedSlot != Slot;
-                Player.Hotbar.Items[Slot]  = Item;
                 Player.Hotbar.SelectedSlot = Slot;
             } else if constexpr (std::is_same_v<Type, BlockAction>) {
                 if (Command.Apply) {

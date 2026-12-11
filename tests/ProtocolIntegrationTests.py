@@ -317,7 +317,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
 
     def test_player_saves_facing_and_hotbar_without_moving(self):
         identity = uuid.uuid4().bytes
-        dirt = b"\x01\x1c\x00\x00"
+        dirt = b"\x20\x1c\x00\x00"  # 32 dirt in the ninth slot.
         grass = b"\x01\x1b\x00\x00"
         support = pack_block_position(3, 63, 3)
         target = pack_block_position(3, 64, 3)
@@ -363,6 +363,9 @@ class ProtocolIntegrationTests(unittest.TestCase):
         with self._connect() as player:
             enter(player, facing, hotbar_packets)
 
+        with open(f"{self.snapshot_directory.name}/world/players/{identity.hex()}.player", encoding="ascii") as save:
+            self.assertEqual(save.read().splitlines()[2:], ["1*minecraft:grass_block"] + ["0*minecraft:air"] * 7 + ["32*minecraft:dirt"])
+
         cls = type(self)
         cls.server.terminate()
         cls.server.communicate(timeout=3)
@@ -374,9 +377,25 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self.assertEqual(read_packet(player), b"\x08" + support + b"\x09")
             self.assertEqual(read_packet(player), b"\x08" + target + b"\x0a")
             self.assertEqual(read_packet(player), b"\x04\x02")
+            player.sendall(frame(b"\x23" + target + b"\x00"))
+            self.assertEqual(read_packet(player), b"\x67\x08")  # Pick the existing stack without replacing it.
             player.sendall(frame(b"\x28\x00" + target + b"\x01\x03"))
             self.assertEqual(read_packet(player), b"\x08" + target + b"\x00")
             self.assertEqual(read_packet(player), b"\x04\x03")
+            leave_after_commands(player)
+
+        with self._connect() as player:
+            enter(player, facing, hotbar_packets)  # Creative placement did not consume any dirt.
+            player.sendall(frame(b"\x37\x00\x2c\x10\x1c\x00\x00"))
+            leave_after_commands(player)
+
+        with self._connect() as player:
+            enter(player, facing, (b"\x6a\x00" + grass, b"\x6a\x08\x10\x1c\x00\x00", b"\x67\x08"))
+            player.sendall(frame(b"\x37\x00\x2c\x00"))
+            leave_after_commands(player)
+
+        with self._connect() as player:
+            enter(player, facing, (b"\x6a\x00" + grass, b"\x67\x08"))
 
     @classmethod
     def tearDownClass(cls):

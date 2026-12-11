@@ -3,6 +3,7 @@
 #include "../World/Storage/BlockNames.h"
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -43,11 +44,22 @@ std::optional<PlayerStateStorage::State> PlayerStateStorage::Load(const PlayerUu
         throw Invalid();
     }
     for (auto& Item : Hotbar.Items) {
-        std::string Name;
-        if (!(Input >> Name)) { throw Invalid(); }
+        // 每个槽位写作 数量*方块名，空槽为 0*minecraft:air。
+        std::string Token;
+        if (!(Input >> Token)) { throw Invalid(); }
+        std::string_view Name      = Token;
+        std::uint32_t    Count     = 0;
+        const auto       Separator = Name.find('*');
+        if (Separator == Name.npos) { throw Invalid(); }
+        const auto End           = Name.data() + Separator;
+        const auto [Next, Error] = std::from_chars(Name.data(), End, Count);
+        if (Error != std::errc{} || Next != End || Count > HotbarItem::MaxCount) { throw Invalid(); }
+        Name.remove_prefix(Separator + 1);
         const auto Block = std::ranges::find(BlockNames, Name);
         if (Block == BlockNames.end()) { throw Invalid(); }
-        Item.Block = static_cast<BlockType>(Block - BlockNames.begin());
+        const auto Type = static_cast<BlockType>(Block - BlockNames.begin());
+        if ((Type == BlockType::Air) != (Count == 0)) { throw Invalid(); }
+        Item = {Type, false, Count};
     }
     Input >> std::ws;
     if (!Input.eof() || Input.bad()) { throw Invalid(); }
@@ -70,7 +82,7 @@ void PlayerStateStorage::Save(const PlayerUuid& a_Uuid, const PlayerPose& a_Pose
     Output << std::setprecision(std::numeric_limits<float>::max_digits10) << a_Pose.Yaw << ' ' << a_Pose.Pitch << ' ' << a_Hotbar.SelectedSlot
            << '\n';
     // 未跟踪的物品只有占位标记，Block 为 Air，重连时不会恢复该标记。
-    for (const auto& Item : a_Hotbar.Items) { Output << BlockNames[static_cast<std::size_t>(Item.Block)] << '\n'; }
+    for (const auto& Item : a_Hotbar.Items) { Output << Item.Count << '*' << BlockNames[static_cast<std::size_t>(Item.Block)] << '\n'; }
     Output.close();
     std::filesystem::rename(Temp, Path);
 }

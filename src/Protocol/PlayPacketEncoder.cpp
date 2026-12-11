@@ -175,11 +175,11 @@ std::vector<std::uint8_t> BuildBlockChangedAckPayload(std::uint32_t a_Sequence) 
     return Payload;
 }
 
-std::vector<std::uint8_t> BuildInventorySlotPayload(std::size_t a_Slot, BlockType a_Block) {
+std::vector<std::uint8_t> BuildInventorySlotPayload(std::size_t a_Slot, HotbarItem a_Item) {
     std::vector<std::uint8_t> Payload;
     AppendVarInt(Payload, ClientboundSetPlayerInventory);
     AppendVarInt(Payload, static_cast<std::uint32_t>(a_Slot));  // 玩家背包内的快捷栏编号为 0～8。
-    AppendBlockItem(Payload, a_Block);
+    AppendBlockItem(Payload, a_Item);
     return Payload;
 }
 

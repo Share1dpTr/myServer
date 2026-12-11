@@ -57,7 +57,7 @@ On disconnect, changed player state is saved by UUID in
 `players/<uuid>.player` under the selected world directory. On reconnect,
 the server restores position, facing direction, the selected hotbar slot,
 and supported creative hotbar blocks. New players start at the world spawn.
-The server tracks block types, not stack counts or custom components;
+The server preserves the counts of ordinary block stacks (1–64), but not custom components;
 untracked items and the rest of the inventory are not saved.
 This server is offline-mode, so the UUID is not authenticated.
 

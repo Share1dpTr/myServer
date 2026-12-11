@@ -11,7 +11,6 @@ using PacketDecoding::ReadBigEndian;
 using PacketDecoding::ReadVarInt;
 
 constexpr std::uint16_t FirstHotbarSlot  = 36;  // 玩家物品栏窗口中的快捷栏起点。
-constexpr std::uint32_t BlockStackLimit  = 64;
 
 bool ReadNonnegativeVarInt(std::span<const std::uint8_t> a_Payload, std::size_t& a_Offset, std::uint32_t& a_Value) {
     return ReadVarInt(a_Payload, a_Offset, a_Value) && (a_Value <= std::numeric_limits<std::int32_t>::max());
@@ -49,9 +48,10 @@ std::optional<HotbarItem> ReadCreativeItem(std::span<const std::uint8_t> a_Paylo
     }
     if (a_Offset != a_Payload.size()) { return std::nullopt; }
 
-    if ((Count > BlockStackLimit) || (Added != 0) || (Removed != 0)) { return HotbarItem{BlockType::Air, true}; }
+    if ((Count > HotbarItem::MaxCount) || (Added != 0) || (Removed != 0)) { return HotbarItem{BlockType::Air, true}; }
     const auto Block = Protocol774::BlockForItem(ItemId);
-    return HotbarItem{Block, Block == BlockType::Air};
+    if (Block == BlockType::Air) { return HotbarItem{BlockType::Air, true}; }
+    return HotbarItem{Block, false, Count};
 }
 
 }  // namespace

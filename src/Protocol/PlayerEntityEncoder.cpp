@@ -13,15 +13,15 @@ using PacketEncoding::AppendFloat64;
 using PacketEncoding::AppendString;
 using PacketEncoding::AppendVarInt;
 
-constexpr std::uint32_t ClientboundAddEntity = 0x01;
+constexpr std::uint32_t ClientboundAddEntity          = 0x01;
 constexpr std::uint32_t ClientboundEntityPositionSync = 0x23;
-constexpr std::uint32_t ClientboundPlayerInfoRemove = 0x43;
-constexpr std::uint32_t ClientboundPlayerInfoUpdate = 0x44;
-constexpr std::uint32_t ClientboundRemoveEntities = 0x4b;
-constexpr std::uint32_t ClientboundRotateHead = 0x51;
-constexpr std::uint32_t ClientboundSetEquipment = 0x64;
-constexpr std::uint32_t PlayerEntityType = 155;
-constexpr std::uint8_t AddPlayerAction = 0x01;
+constexpr std::uint32_t ClientboundPlayerInfoRemove   = 0x43;
+constexpr std::uint32_t ClientboundPlayerInfoUpdate   = 0x44;
+constexpr std::uint32_t ClientboundRemoveEntities     = 0x4b;
+constexpr std::uint32_t ClientboundRotateHead         = 0x51;
+constexpr std::uint32_t ClientboundSetEquipment       = 0x64;
+constexpr std::uint32_t PlayerEntityType              = 155;
+constexpr std::uint8_t  AddPlayerAction               = 0x01;
 
 std::uint8_t EncodeAngle(float a_Degrees) {
     return static_cast<std::uint8_t>(static_cast<int>(std::floor(std::fmod(a_Degrees, 360.0) * (256.0 / 360.0))));
@@ -72,9 +72,9 @@ std::vector<std::uint8_t> BuildMainHandEquipmentPayload(std::int32_t a_EntityId,
     std::vector<std::uint8_t> Payload;
     AppendVarInt(Payload, ClientboundSetEquipment);
     AppendVarInt(Payload, static_cast<std::uint32_t>(a_EntityId));
-    AppendByte(Payload, 0);  // 主手槽位 0；最高位为 0 表示这是最后一个装备条目。
+    AppendByte(Payload, 0);  // 主手槽位 0
 
-    AppendBlockItem(Payload, a_Item.Block);
+    AppendBlockItem(Payload, a_Item);
     return Payload;
 }
 

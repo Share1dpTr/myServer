@@ -165,8 +165,8 @@ bool PlaySession::SendPlayInitialization() {
 
     // 新进入世界的客户端默认快捷栏为空、选中第 0 格。
     for (std::size_t Slot = 0; Slot < m_InitialHotbar.Items.size(); ++Slot) {
-        const auto Block = m_InitialHotbar.Items[Slot].Block;
-        if (Block != BlockType::Air && !m_Outbox.Enqueue(Protocol774::BuildInventorySlotPayload(Slot, Block))) { return false; }
+        const auto& Item = m_InitialHotbar.Items[Slot];
+        if (Item.Block != BlockType::Air && !m_Outbox.Enqueue(Protocol774::BuildInventorySlotPayload(Slot, Item))) { return false; }
     }
     return m_InitialHotbar.SelectedSlot == 0 || m_Outbox.Enqueue(Protocol774::BuildSelectedSlotPayload(m_InitialHotbar.SelectedSlot));
 }
@@ -363,7 +363,7 @@ bool PlaySession::CompleteGameCommand() {
     }
     if (Result.Picked != std::nullopt) {
         const auto& Pick = *Result.Picked;
-        if (Pick.Changed && !m_Outbox.Enqueue(Protocol774::BuildInventorySlotPayload(Pick.Slot, Pick.Item.Block))) { return false; }
+        if (Pick.Changed && !m_Outbox.Enqueue(Protocol774::BuildInventorySlotPayload(Pick.Slot, Pick.Item))) { return false; }
         if (!m_Outbox.Enqueue(Protocol774::BuildSelectedSlotPayload(Pick.Slot))) { return false; }
     }
     for (const auto& State : Result.Blocks) {

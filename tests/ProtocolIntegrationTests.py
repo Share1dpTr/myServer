@@ -227,6 +227,69 @@ class ProtocolIntegrationTests(unittest.TestCase):
             cls.server.communicate()
             raise
 
+    def test_drop_one_and_stack_are_visible_to_later_players(self):
+        def enter(connection, name, identity=None):
+            self._enter_play(connection, name, identity)
+            init = [read_packet(connection) for _ in PLAY_INITIALIZATION_PACKET_IDS]
+            self._read_chunk_batch(connection)
+            connection.sendall(frame(b"\x00\x01") + frame(b"\x2b"))
+            return struct.unpack_from(">i", init[0], 1)[0]
+
+        def read_drop(connection, spawn=None):
+            if spawn is None:
+                spawn = read_packet(connection)
+            self.assertEqual(spawn[0], 0x01)
+            entity_id, offset = decode_varint(spawn, 1)
+            entity_type, offset = decode_varint(spawn, offset + 16)
+            self.assertEqual(entity_type, 71)
+            x, y, z = struct.unpack_from(">ddd", spawn, offset)
+            self.assertEqual((x, y), (0.5, 64.0))
+            self.assertGreater(z, 0.5)
+            metadata = read_packet(connection)
+            prefix = b"\x61" + encode_varint(entity_id) + b"\x08\x07"
+            self.assertTrue(metadata.startswith(prefix))
+            self.assertEqual(metadata[len(prefix) + 1:], b"\x1c\x00\x00\xff")
+            return entity_id, metadata[len(prefix)]
+
+        identity = uuid.uuid4().bytes
+        with self._connect() as player, self._connect() as observer:
+            player_id = enter(player, "Dropper", identity)
+            player.sendall(frame(b"\x37\x00\x24\x20\x1c\x00\x00"))
+            dropped = {}
+            for action, remaining, count in ((4, b"\x1f\x1c\x00\x00", 1), (3, b"\x00", 31)):
+                player.sendall(frame(b"\x28" + bytes([action]) + bytes(10)))
+                slot_update = b"\x6a\x00" + remaining
+                first = read_packet(player)
+                if first == slot_update:
+                    entity_id, actual = read_drop(player)
+                else:
+                    entity_id, actual = read_drop(player, first)
+                    self.assertEqual(read_packet(player), slot_update)
+                self.assertEqual(actual, count)
+                dropped[entity_id] = count
+            self.assertEqual(len(dropped), 2)
+            self.assertNotIn(player_id, dropped)
+            enter(observer, "Observer")
+            for packet_id in (0x44, 0x01, 0x64):
+                self.assertEqual(read_packet(observer)[0], packet_id)
+            self.assertEqual(dict(read_drop(observer) for _ in dropped), dropped)
+            player.shutdown(socket.SHUT_WR)
+            self.assertEqual(read_packet(observer), b"\x4b\x01" + encode_varint(player_id))
+            self.assertEqual(read_packet(observer), b"\x43\x01" + identity)
+            observer.settimeout(0.2)
+            with self.assertRaises(socket.timeout):
+                observer.recv(1, socket.MSG_PEEK)
+
+        with self._connect() as reconnected:
+            enter(reconnected, "Dropper", identity)
+            self.assertEqual(dict(read_drop(reconnected) for _ in dropped), dropped)
+
+        # This test's dropped entities are intentionally not persisted.
+        cls = type(self)
+        cls.server.terminate()
+        cls.server.communicate(timeout=3)
+        cls._start_server()
+
     def test_chunk_edits_survive_server_restart(self):
         def enter_test_area(connection):
             self._enter_play(connection)

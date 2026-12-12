@@ -51,7 +51,10 @@ PLAY_NAMES = {
         0x0C: "Client Tick End",
         0x1B: "Keep Alive",
         0x1E: "Set Player Position and Rotation",
+        0x28: "Player Action",
         0x2B: "Player Loaded",
+        0x34: "Set Held Item",
+        0x37: "Set Creative Mode Slot",
     },
     "server": {
         CHUNK_BATCH_FINISHED: "Chunk Batch Finished",
@@ -259,6 +262,32 @@ def decode_packet_fields(payload, packet_id, direction, state):
             return [f"registry={registry!r}", f"entry_count={entry_count}"]
 
         if state == "Play":
+            if direction == "client" and packet_id == 0x28:
+                action, offset = minecraft.decode_varint(payload, offset)
+                # Packed block position (8 bytes) and block face precede the sequence.
+                sequence, offset = minecraft.decode_varint(payload, offset + 9)
+                if offset != len(payload):
+                    raise ValueError("trailing data in Player Action")
+                name = {3: "drop_stack", 4: "drop_one"}.get(action, str(action))
+                return [f"action={name}", f"sequence={sequence}"]
+
+            if direction == "client" and packet_id in (0x34, 0x37):
+                if len(payload) - offset < 2:
+                    raise ValueError("truncated slot")
+                slot, = struct.unpack_from(">h", payload, offset)
+                offset += 2
+                fields = [f"slot={slot}"]
+                if packet_id == 0x34:
+                    if offset != len(payload):
+                        raise ValueError("trailing data in Set Held Item")
+                    return fields
+                count, offset = minecraft.decode_varint(payload, offset)
+                fields.append(f"count={count}")
+                if count:
+                    item, offset = minecraft.decode_varint(payload, offset)
+                    fields.append(f"item_id={item}")
+                return fields
+
             if direction == "client" and packet_id == 0x00:
                 teleport_id, offset = minecraft.decode_varint(payload, offset)
                 if offset != len(payload):

@@ -18,6 +18,12 @@ struct PlayerProfile {
     std::string Username;
 };
 
+struct DroppedItem {
+    PlayerUuid Uuid;
+    PlayerPose Pose;
+    HotbarItem Stack;
+};
+
 struct PlayerSnapshot {
     PlayerProfile Profile;
     PlayerPose    Pose;
@@ -30,6 +36,7 @@ class PlayerRegistry {
     struct Snapshot {
         std::uint64_t                                    Revision;
         std::unordered_map<std::int32_t, PlayerSnapshot> Players;  //<EntityId, PlayerSnapshot>
+        std::unordered_map<std::int32_t, DroppedItem>    Drops;
     };
 
     /**
@@ -88,6 +95,8 @@ class PlayerRegistry {
      */
     std::optional<Snapshot> SnapshotIfChanged(const std::optional<std::uint64_t> a_KnownRevision, const std::int32_t a_ViewerId) const;
 
+    bool SpawnDrop(const PlayerPose& a_Pose, HotbarItem a_Stack);
+
     // 玩家首次发布姿态后计为在线。
     [[nodiscard]] std::size_t OnlineCount() const;
 
@@ -101,8 +110,9 @@ class PlayerRegistry {
         HotbarItem                MainHand{};
     };
 
-    mutable std::mutex                      m_Mutex;
-    std::unordered_map<std::int32_t, Entry> m_Players;
-    std::uint32_t                           m_NextEntityId = 1;
-    std::uint64_t                           m_Revision     = 0;  // 修订号
+    mutable std::mutex                            m_Mutex;
+    std::unordered_map<std::int32_t, Entry>       m_Players;
+    std::unordered_map<std::int32_t, DroppedItem> m_Drops;
+    std::uint32_t                                 m_NextEntityId = 1;
+    std::uint64_t                                 m_Revision     = 0;  // 修订号
 };

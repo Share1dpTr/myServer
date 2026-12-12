@@ -27,6 +27,23 @@ std::uint8_t EncodeAngle(float a_Degrees) {
     return static_cast<std::uint8_t>(static_cast<int>(std::floor(std::fmod(a_Degrees, 360.0) * (256.0 / 360.0))));
 }
 
+std::vector<std::uint8_t> BuildSpawnEntity(std::int32_t a_EntityId, const PlayerUuid& a_Uuid, std::uint32_t a_Type, const PlayerPose& Pose) {
+    std::vector<std::uint8_t> Payload;
+    AppendVarInt(Payload, ClientboundAddEntity);
+    AppendVarInt(Payload, static_cast<std::uint32_t>(a_EntityId));
+    Payload.insert(Payload.end(), a_Uuid.begin(), a_Uuid.end());
+    AppendVarInt(Payload, a_Type);
+    AppendFloat64(Payload, Pose.X);
+    AppendFloat64(Payload, Pose.Y);
+    AppendFloat64(Payload, Pose.Z);
+    AppendByte(Payload, 0);  // 全零的压缩速度向量只占一个字节。
+    AppendByte(Payload, EncodeAngle(Pose.Pitch));
+    AppendByte(Payload, EncodeAngle(Pose.Yaw));
+    AppendByte(Payload, EncodeAngle(Pose.Yaw));  // 头部朝向。
+    AppendVarInt(Payload, 0);
+    return Payload;
+}
+
 }  // namespace
 
 namespace Protocol774 {
@@ -51,20 +68,22 @@ std::vector<std::uint8_t> BuildRemovePlayerInfoPayload(const PlayerUuid& a_Uuid)
 }
 
 std::vector<std::uint8_t> BuildSpawnPlayerPayload(std::int32_t a_EntityId, const PlayerSnapshot& a_Player) {
+    return BuildSpawnEntity(a_EntityId, a_Player.Profile.Uuid, PlayerEntityType, a_Player.Pose);
+}
+
+std::vector<std::uint8_t> BuildSpawnDropPayload(std::int32_t a_EntityId, const DroppedItem& a_Drop) {
+    constexpr std::uint32_t ItemEntityType = 71;
+    return BuildSpawnEntity(a_EntityId, a_Drop.Uuid, ItemEntityType, a_Drop.Pose);
+}
+
+std::vector<std::uint8_t> BuildDropMetadata(std::int32_t a_EntityId, HotbarItem a_Item) {
     std::vector<std::uint8_t> Payload;
-    AppendVarInt(Payload, ClientboundAddEntity);
-    AppendVarInt(Payload, static_cast<std::uint32_t>(a_EntityId));
-    Payload.insert(Payload.end(), a_Player.Profile.Uuid.begin(), a_Player.Profile.Uuid.end());
-    AppendVarInt(Payload, PlayerEntityType);
-    const auto& Pose = a_Player.Pose;
-    AppendFloat64(Payload, Pose.X);
-    AppendFloat64(Payload, Pose.Y);
-    AppendFloat64(Payload, Pose.Z);
-    AppendByte(Payload, 0);  // 全零的压缩速度向量只占一个字节。
-    AppendByte(Payload, EncodeAngle(Pose.Pitch));
-    AppendByte(Payload, EncodeAngle(Pose.Yaw));
-    AppendByte(Payload, EncodeAngle(Pose.Yaw));  // 头部朝向。
-    AppendVarInt(Payload, 0);
+    AppendVarInt(Payload, 0x61);  // Set Entity Data (protocol 774).
+    AppendVarInt(Payload, a_EntityId);
+    AppendByte(Payload, 8);    // Item entity's stack field.
+    AppendVarInt(Payload, 7);  // ItemStack serializer.
+    AppendBlockItem(Payload, a_Item);
+    AppendByte(Payload, 0xff);
     return Payload;
 }
 
@@ -102,7 +121,7 @@ std::vector<std::uint8_t> BuildPlayerHeadYawPayload(std::int32_t a_EntityId, flo
     return Payload;
 }
 
-std::vector<std::uint8_t> BuildRemovePlayerEntityPayload(std::int32_t a_EntityId) {
+std::vector<std::uint8_t> BuildRemoveEntityPayload(std::int32_t a_EntityId) {
     std::vector<std::uint8_t> Payload;
     AppendVarInt(Payload, ClientboundRemoveEntities);
     AppendVarInt(Payload, 1);

@@ -19,7 +19,7 @@ bool PlayerReplication::Sync(PlayOutbox& a_Outbox, const PlayerRegistry& a_Playe
     // 先移除消失的实体，允许同一个 UUID 断线重连后使用新的实体 ID。
     for (const auto& [EntityId, Player] : m_VisiblePlayers) {
         if (Players.contains(EntityId)) { continue; }
-        if (!a_Outbox.Enqueue(Protocol774::BuildRemovePlayerEntityPayload(EntityId)) ||
+        if (!a_Outbox.Enqueue(Protocol774::BuildRemoveEntityPayload(EntityId)) ||
             !a_Outbox.Enqueue(Protocol774::BuildRemovePlayerInfoPayload(Player.Profile.Uuid))) {
             return false;
         }
@@ -45,6 +45,18 @@ bool PlayerReplication::Sync(PlayOutbox& a_Outbox, const PlayerRegistry& a_Playe
             if (!a_Outbox.Enqueue(Protocol774::BuildMainHandEquipmentPayload(EntityId, Player.MainHand))) { return false; }
         }
     }
+    std::unordered_set<std::int32_t> VisibleDrops;
+    for (const auto& [Id, Drop] : Snapshot->Drops) {
+        if (!a_View.HasSentChunk(ChunkFromPosition(Drop.Pose.X, Drop.Pose.Z))) { continue; }
+        VisibleDrops.insert(Id);
+        if (m_VisibleDrops.contains(Id)) { continue; }
+        if (!a_Outbox.Enqueue(Protocol774::BuildSpawnDropPayload(Id, Drop)) ||
+            !a_Outbox.Enqueue(Protocol774::BuildDropMetadata(Id, Drop.Stack))) { return false; }
+    }
+    for (const auto Id : m_VisibleDrops) {
+        if (!VisibleDrops.contains(Id) && !a_Outbox.Enqueue(Protocol774::BuildRemoveEntityPayload(Id))) { return false; }
+    }
+    m_VisibleDrops = std::move(VisibleDrops);
     m_VisiblePlayers     = std::move(Players);
     m_SeenPlayerRevision = Snapshot->Revision;
     return true;

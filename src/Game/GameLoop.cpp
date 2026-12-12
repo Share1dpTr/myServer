@@ -6,8 +6,10 @@
 #include "BlockInteraction.h"
 
 #include <chrono>
+#include <cmath>
 #include <exception>
 #include <iostream>
+#include <numbers>
 #include <type_traits>
 #include <utility>
 
@@ -137,11 +139,29 @@ GameLoop::Result GameLoop::Execute(std::int32_t a_EntityId, const Command& a_Com
             } else if constexpr (std::is_same_v<Type, SetSlot>) {
                 Player.SaveChanged |= Player.Hotbar.Items[Command.Slot] != Command.Item;
                 Player.Hotbar.Items[Command.Slot] = Command.Item;
+            } else if constexpr (std::is_same_v<Type, Drop>) {
+                auto& Stack = Player.Hotbar.Items[Player.Hotbar.SelectedSlot];
+                if (!Player.Ready || Stack.Untracked) { return; }
+                if (Stack.Count != 0) {
+                    auto         DropPose = Player.Pose;
+                    const double Angle    = DropPose.Yaw * (std::numbers::pi / 180.0);
+                    DropPose.X -= std::sin(Angle) * 0.7;
+                    DropPose.Z += std::cos(Angle) * 0.7;
+                    HotbarItem Dropped = Stack;
+                    if (!Command.WholeStack) { Dropped.Count = 1; }
+                    if (m_Players->SpawnDrop(DropPose, Dropped)) {
+                        Stack.Count -= Dropped.Count;
+                        if (!Stack.Count) { Stack = {}; }
+                        Player.SaveChanged = true;
+                    }
+                }
+                Output.DropSlot       = Player.Hotbar.SelectedSlot;
+                Output.RemainingStack = Stack;
             } else if constexpr (std::is_same_v<Type, PickBlock>) {
                 const auto Item = BlockInteraction::PickBlockInCreative(*m_World, Player.Pose, Command.Position);
                 if (Item.Block == BlockType::Air) { return; }
-                const auto Slot = Player.Hotbar.SlotForPick(Item);
-                auto& Stack = Player.Hotbar.Items[Slot];
+                const auto Slot    = Player.Hotbar.SlotForPick(Item);
+                auto&      Stack   = Player.Hotbar.Items[Slot];
                 const bool Changed = Stack.Block != Item.Block;
                 if (Changed) { Stack = Item; }
                 Output.Picked = SlotChange{Slot, Stack, Changed};

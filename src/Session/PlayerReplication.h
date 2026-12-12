@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 
 class ChunkView;
 class PlayOutbox;
@@ -37,6 +38,7 @@ class PlayerReplication {
     void InvalidateVisibility();
 
    private:
+    std::unordered_set<std::int32_t>                 m_VisibleDrops;
     std::unordered_map<std::int32_t, PlayerSnapshot> m_VisiblePlayers;      // 本连接可见的玩家状态
     std::optional<std::uint64_t>                     m_SeenPlayerRevision;  // 修订号，每次同步都要从 `PlayerRegistry` 获取；空值表示下次强制同步。
 };

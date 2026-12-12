@@ -79,8 +79,8 @@ class PlaySession::PlayWakeup final : public BlockUpdateSubscription::Wakeup {
 PlaySession::PlaySession(int a_Socket, World& a_World, PlayerRegistry& a_Players, GameLoop& a_Game, PlayerProfile a_Profile)
     : m_Socket(a_Socket), m_World(a_World), m_Players(a_Players), m_Game(a_Game), m_Username(a_Profile.Username) {
     if (const auto Joined = m_Game.Join(a_Profile)) {
-        m_EntityId = Joined->EntityId;
-        m_Pose     = Joined->Pose;
+        m_EntityId      = Joined->EntityId;
+        m_Pose          = Joined->Pose;
         m_InitialHotbar = Joined->Hotbar;
     } else {
         const auto Reason =
@@ -158,8 +158,7 @@ bool PlaySession::SendPlayInitialization() {
         !m_Outbox.Enqueue(Protocol774::BuildCreativeAbilitiesPayload()) ||
         !m_Outbox.Enqueue(Protocol774::BuildPlayerPositionPayload(*m_PendingTeleportId, m_Pose)) ||
         !m_Outbox.Enqueue(Protocol774::BuildSpawnPositionPayload(FlatWorld::SpawnX, FlatWorld::SpawnY, FlatWorld::SpawnZ)) ||
-        !m_Outbox.Enqueue(Protocol774::BuildStartWaitingForLevelChunksPayload()) ||
-        !UpdateChunkView(ChunkFromPosition(m_Pose.X, m_Pose.Z))) {
+        !m_Outbox.Enqueue(Protocol774::BuildStartWaitingForLevelChunksPayload()) || !UpdateChunkView(ChunkFromPosition(m_Pose.X, m_Pose.Z))) {
         return false;
     }
 
@@ -270,6 +269,9 @@ bool PlaySession::HandleBlockDigging(std::span<const std::uint8_t> a_Payload) {
 
     const auto Action = Protocol774::DecodePlayerAction(a_Payload);
     if (!Action) { return false; }
+    if (Action->Type == PlayerActionType::DropItem || Action->Type == PlayerActionType::DropAllItems) {
+        return !IsPlayerReady() || SubmitGameCommand(GameLoop::Drop{Action->Type == PlayerActionType::DropAllItems});
+    }
     if (Action->Type > PlayerActionType::StopDestroyBlock) { return true; }  // TODO:暂时不处理破坏以外的操作
 
     const bool Visible = HasSentBlockChunk(Action->Position);
@@ -361,6 +363,7 @@ bool PlaySession::CompleteGameCommand() {
         const auto Center = ChunkFromPosition(m_Pose.X, m_Pose.Z);
         if (m_View.Center() != Center && !UpdateChunkView(Center)) { return false; }
     }
+    if (Result.DropSlot && !m_Outbox.Enqueue(Protocol774::BuildInventorySlotPayload(*Result.DropSlot, Result.RemainingStack))) { return false; }
     if (Result.Picked != std::nullopt) {
         const auto& Pick = *Result.Picked;
         if (Pick.Changed && !m_Outbox.Enqueue(Protocol774::BuildInventorySlotPayload(Pick.Slot, Pick.Item))) { return false; }
@@ -484,10 +487,10 @@ void PlaySession::RunPlayLoop() {
         const auto PollResult = poll(Events, 2, Timeout);
         if ((PollResult < 0) && (errno != EINTR)) { return; }
         if ((PollResult > 0) && (((Events[0].revents | Events[1].revents) & (POLLERR | POLLNVAL)) != 0)) { return; }
-        if (PollResult > 0 && !CanRead && (Events[0].revents & (POLLRDHUP | POLLHUP))) {
+        if (PollResult > 0 && !CanRead && (Events[0].revents & (POLLRDHUP | POLLHUP))) {  // 暂停读包期间，发现客户端挂断
             std::cerr << "Play peer closed while reads were paused for " << m_Username << '\n';
             return;
         }
-        if (PollResult > 0 && (Events[1].revents & POLLIN) && !m_Wakeup->Consume()) { return; }
+        if (PollResult > 0 && (Events[1].revents & POLLIN) && !m_Wakeup->Consume()) { return; }  // 内部唤醒通知读取失败
     }
 }

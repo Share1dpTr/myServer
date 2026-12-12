@@ -149,14 +149,20 @@ GameLoop::Result GameLoop::Execute(std::int32_t a_EntityId, const Command& a_Com
                     DropPose.Z += std::cos(Angle) * 0.7;
                     HotbarItem Dropped = Stack;
                     if (!Command.WholeStack) { Dropped.Count = 1; }
-                    if (m_Players->SpawnDrop(DropPose, Dropped)) {
+                    if (m_Players->SpawnDrop(DropPose, Dropped, m_World->AgeInTicks())) {
                         Stack.Count -= Dropped.Count;
                         if (!Stack.Count) { Stack = {}; }
                         Player.SaveChanged = true;
                     }
                 }
-                Output.DropSlot       = Player.Hotbar.SelectedSlot;
-                Output.RemainingStack = Stack;
+                Output.UpdatedSlots[Player.Hotbar.SelectedSlot] = Stack;
+            } else if constexpr (std::is_same_v<Type, CollectNearby>) {
+                const auto Before = Player.Hotbar.Items;
+                if (!Player.Ready || !m_Players->CollectNearby(Player.Pose, Player.Hotbar, m_World->AgeInTicks())) { return; }
+                Player.SaveChanged = true;
+                for (std::size_t Slot = 0; Slot < Before.size(); ++Slot) {
+                    if (Before[Slot] != Player.Hotbar.Items[Slot]) { Output.UpdatedSlots[Slot] = Player.Hotbar.Items[Slot]; }
+                }
             } else if constexpr (std::is_same_v<Type, PickBlock>) {
                 const auto Item = BlockInteraction::PickBlockInCreative(*m_World, Player.Pose, Command.Position);
                 if (Item.Block == BlockType::Air) { return; }

@@ -24,6 +24,7 @@ class BlockUpdateSubscription;
 class GameLoop {
    public:
     struct Ready {};
+    struct CollectNearby {};
     struct Move {
         PlayerPose Pose;
     };
@@ -48,7 +49,7 @@ class GameLoop {
         std::uint32_t                            Sequence;
         std::shared_ptr<BlockUpdateSubscription> Source;
     };
-    using Command = std::variant<Ready, Move, SelectSlot, SetSlot, Drop, PickBlock, BlockAction>;
+    using Command = std::variant<Ready, Move, SelectSlot, SetSlot, Drop, CollectNearby, PickBlock, BlockAction>;
 
     struct SlotChange {
         std::size_t Slot;
@@ -59,13 +60,12 @@ class GameLoop {
         BlockPosition Position;
         BlockType     Block;
     };
-    struct Result {                                               // 游戏线程处理完一条命令后，交给 `Connection` 线程的数据
-        std::optional<PlayerPose>                Pose;            // 移动命令处理后的玩家姿态
-        std::optional<std::size_t>               DropSlot;        // 要丢弃的槽位
-        HotbarItem                               RemainingStack;  // 槽位剩余数量
-        std::optional<SlotChange>                Picked;          // 中键选取方块的结果
-        std::array<std::optional<BlockState>, 2> Blocks;          // 最多两个要回传的方块状态，对应[点击或破坏的方块，放置的方块]
-        std::optional<std::uint32_t>             Sequence;        // 客户端发来的方块操作序号
+    struct Result {                                                             // 游戏线程处理完一条命令后，交给 `Connection` 线程的数据
+        std::optional<PlayerPose>                                        Pose;  // 移动命令处理后的玩家姿态
+        std::array<std::optional<HotbarItem>, CreativeHotbar::SlotCount> UpdatedSlots{};
+        std::optional<SlotChange>                                        Picked;    // 中键选取方块的结果
+        std::array<std::optional<BlockState>, 2>                         Blocks;    // 最多两个要回传的方块状态，对应[点击或破坏的方块，放置的方块]
+        std::optional<std::uint32_t>                                     Sequence;  // 客户端发来的方块操作序号
     };
 
     struct JoinedPlayer {

@@ -14,6 +14,23 @@
 
 namespace {
 
+bool TestDropPickup() {
+    PlayerRegistry Registry;
+    CreativeHotbar First, Second;
+    First.Items.fill({BlockType::Air, true});  // 未跟踪的物品不是空槽。
+    First.Items[4] = {BlockType::Dirt, false, 63};
+    if (!Registry.SpawnDrop({}, {BlockType::Dirt, false, 32}, 0)) { return false; }
+    if (Registry.CollectNearby({}, First, 39) || Registry.CollectNearby({10, 0, 0}, First, 40)) { return false; }
+    if (!Registry.CollectNearby({}, First, 40) || First.Items[4].Count != 64) { return false; }
+    if (Registry.CollectNearby({}, First, 41)) { return false; }
+    const auto Partial = Registry.SnapshotIfChanged(std::nullopt, 0);
+    if (!Partial || Partial->Drops.size() != 1 || Partial->Drops.begin()->second.Stack.Count != 31) { return false; }
+    Second.Items[8] = {BlockType::Dirt, false, 63};
+    if (!Registry.CollectNearby({}, Second, 41)) { return false; }
+    if (Second.Items[8].Count != 64 || Second.Items[0] != HotbarItem{BlockType::Dirt, false, 30}) { return false; }
+    return !Registry.CollectNearby({}, First, 42) && Registry.SnapshotIfChanged(std::nullopt, 0)->Drops.empty();
+}
+
 bool TestWorldTicksWithoutPlayerCommands() {
     using namespace std::chrono_literals;
     using Clock = std::chrono::steady_clock;
@@ -252,6 +269,7 @@ bool TestDisconnectDuringWakeup() {
 }  // namespace
 
 int main() {
+    if (!TestDropPickup()) { std::cerr << "Drop pickup failed\n"; return 1; }
     World WorldUnderTest;
 
     // 世界坐标 (-1, 63, -17) 位于区块 (-1, -2) 的本地列 (15, 15)。

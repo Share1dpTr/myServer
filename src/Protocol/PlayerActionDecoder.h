@@ -13,14 +13,14 @@ inline constexpr std::uint32_t ServerboundPlayerAction = 0x28;
 inline constexpr std::uint32_t ServerboundUseItemOn    = 0x3f;
 
 enum class PlayerActionType : std::uint32_t {
-    StartDestroyBlock   = 0,
-    AbortDestroyBlock   = 1,
-    StopDestroyBlock    = 2,
-    DropAllItems        = 3,
-    DropItem            = 4,
-    ReleaseUseItem      = 5,
-    SwapItemWithOffhand = 6,
-    Stab                = 7,
+    StartDestroyBlock   = 0,  // 开始破坏方块
+    AbortDestroyBlock   = 1,  // 中途取消破坏方块
+    StopDestroyBlock    = 2,  // 客户端报告方块已挖完
+    DropAllItems        = 3,  // 丢弃当前选中槽位的整组物品（Ctrl+Q）
+    DropItem            = 4,  // 丢弃当前选中槽位的一个物品（Q）
+    ReleaseUseItem      = 5,  // 松开使用键，结束持续使用物品
+    SwapItemWithOffhand = 6,  // 交换主手和副手物品（F）
+    Stab                = 7,  // 戳刺动作
 };
 
 /** @brief 客户端 Player Action 数据包解码后供 Play 阶段处理的动作信息。 */

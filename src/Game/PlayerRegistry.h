@@ -19,9 +19,10 @@ struct PlayerProfile {
 };
 
 struct DroppedItem {
-    PlayerUuid Uuid;
-    PlayerPose Pose;
-    HotbarItem Stack;
+    PlayerUuid    Uuid;
+    PlayerPose    Pose;
+    HotbarItem    Stack;
+    std::uint64_t PickupTick;
 };
 
 struct PlayerSnapshot {
@@ -95,7 +96,8 @@ class PlayerRegistry {
      */
     std::optional<Snapshot> SnapshotIfChanged(const std::optional<std::uint64_t> a_KnownRevision, const std::int32_t a_ViewerId) const;
 
-    bool SpawnDrop(const PlayerPose& a_Pose, HotbarItem a_Stack);
+    bool SpawnDrop(const PlayerPose& a_Pose, HotbarItem a_Stack, std::uint64_t a_Tick);
+    bool CollectNearby(const PlayerPose& a_Pose, CreativeHotbar& a_Hotbar, std::uint64_t a_Tick);
 
     // 玩家首次发布姿态后计为在线。
     [[nodiscard]] std::size_t OnlineCount() const;
@@ -113,6 +115,8 @@ class PlayerRegistry {
     mutable std::mutex                            m_Mutex;
     std::unordered_map<std::int32_t, Entry>       m_Players;
     std::unordered_map<std::int32_t, DroppedItem> m_Drops;
-    std::uint32_t                                 m_NextEntityId = 1;
+    std::uint32_t                                 m_NextEntityId = 1;  // 为每个实体(包括掉落物)分配的ID池
     std::uint64_t                                 m_Revision     = 0;  // 修订号
 };
+
+// TODO: 目前还有一个问题就是掉落物是没有物理碰撞箱和动画的，比如在空中丢一个方块出去并不会按照抛物线掉落

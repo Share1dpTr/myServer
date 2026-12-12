@@ -264,7 +264,7 @@ bool PlaySession::HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const
     return SubmitGameCommand(GameLoop::Move{*Pose});
 }
 
-bool PlaySession::HandleBlockDigging(std::span<const std::uint8_t> a_Payload) {
+bool PlaySession::HandlePlayerAction(std::span<const std::uint8_t> a_Payload) {
     using Protocol774::PlayerActionType;
 
     const auto Action = Protocol774::DecodePlayerAction(a_Payload);
@@ -272,7 +272,7 @@ bool PlaySession::HandleBlockDigging(std::span<const std::uint8_t> a_Payload) {
     if (Action->Type == PlayerActionType::DropItem || Action->Type == PlayerActionType::DropAllItems) {
         return !IsPlayerReady() || SubmitGameCommand(GameLoop::Drop{Action->Type == PlayerActionType::DropAllItems});
     }
-    if (Action->Type > PlayerActionType::StopDestroyBlock) { return true; }  // TODO:暂时不处理破坏以外的操作
+    if (Action->Type > PlayerActionType::StopDestroyBlock) { return true; }  //! 其余尚未实现的 Player Action 暂时忽略。
 
     const bool Visible = HasSentBlockChunk(Action->Position);
     const bool Apply   = Action->Type == PlayerActionType::StartDestroyBlock && !m_PendingTeleportId && Visible;
@@ -286,7 +286,7 @@ bool PlaySession::HandlePickItemFromBlock(std::span<const std::uint8_t> a_Payloa
     return SubmitGameCommand(GameLoop::PickBlock{*Position});
 }
 
-bool PlaySession::HandleSetCarriedItem(std::span<const std::uint8_t> a_Payload) {
+bool PlaySession::HandleHotbarSlotSelection(std::span<const std::uint8_t> a_Payload) {
     const auto Slot = Protocol774::DecodeCarriedSlot(a_Payload);
     return Slot && SubmitGameCommand(GameLoop::SelectSlot{*Slot});
 }
@@ -363,7 +363,10 @@ bool PlaySession::CompleteGameCommand() {
         const auto Center = ChunkFromPosition(m_Pose.X, m_Pose.Z);
         if (m_View.Center() != Center && !UpdateChunkView(Center)) { return false; }
     }
-    if (Result.DropSlot && !m_Outbox.Enqueue(Protocol774::BuildInventorySlotPayload(*Result.DropSlot, Result.RemainingStack))) { return false; }
+    for (std::size_t Slot = 0; Slot < Result.UpdatedSlots.size(); ++Slot) {
+        const auto& Item = Result.UpdatedSlots[Slot];
+        if (Item && !m_Outbox.Enqueue(Protocol774::BuildInventorySlotPayload(Slot, *Item))) { return false; }
+    }
     if (Result.Picked != std::nullopt) {
         const auto& Pick = *Result.Picked;
         if (Pick.Changed && !m_Outbox.Enqueue(Protocol774::BuildInventorySlotPayload(Pick.Slot, Pick.Item))) { return false; }
@@ -394,17 +397,30 @@ bool PlaySession::ReceivePlayPacket(std::uint32_t a_PacketId, std::span<const st
 }
 
 bool PlaySession::DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload) {
+    // PacketId
+    // ├── 0x23  中键选取方块
+    // ├── 0x28  Player Action
+    // │   ├── 0  开始挖掘
+    // │   ├── 1  取消挖掘
+    // │   ├── 2  结束挖掘
+    // │   ├── 3  丢弃整组
+    // │   ├── 4  丢弃一个
+    // │   ├── 5  停止使用物品
+    // │   ├── 6  交换主副手
+    // │   └── 7  戳刺
+    // └── 0x3F  对方块使用物品
+
     switch (a_PacketId) {
         case ServerboundTeleportConfirm: return HandleTeleportConfirm(a_Payload);
         case Protocol774::ServerboundMovePlayerPosition:
         case Protocol774::ServerboundMovePlayerPositionLook:
         case Protocol774::ServerboundMovePlayerLook:
-        case Protocol774::ServerboundMovePlayerStatusOnly: return HandlePlayerMovement(a_PacketId, a_Payload);
-        case Protocol774::ServerboundPlayerAction: return HandleBlockDigging(a_Payload);
-        case Protocol774::ServerboundPickItemFromBlock: return HandlePickItemFromBlock(a_Payload);
-        case Protocol774::ServerboundSetCarriedItem: return HandleSetCarriedItem(a_Payload);
-        case Protocol774::ServerboundSetCreativeSlot: return HandleSetCreativeSlot(a_Payload);
-        case Protocol774::ServerboundUseItemOn: return HandleBlockPlacement(a_Payload);
+        case Protocol774::ServerboundMovePlayerStatusOnly: return HandlePlayerMovement(a_PacketId, a_Payload);  // 仅上报着地和水平碰撞状态
+        case Protocol774::ServerboundPlayerAction: return HandlePlayerAction(a_Payload);                        // 按动作类型处理挖掘、丢弃等操作
+        case Protocol774::ServerboundPickItemFromBlock: return HandlePickItemFromBlock(a_Payload);              // 中键选取指向的方块
+        case Protocol774::ServerboundSelectHotbarSlot: return HandleHotbarSlotSelection(a_Payload);             // 切换快捷栏选中槽位（数字键或滚轮）
+        case Protocol774::ServerboundSetCreativeSlot: return HandleSetCreativeSlot(a_Payload);                  // 创造模式下修改槽位内容或清空槽位
+        case Protocol774::ServerboundUseItemOn: return HandleBlockPlacement(a_Payload);                         // 对方块使用物品，目前只处理放置方块
         case ServerboundPlayerLoaded:
             if (!a_Payload.empty()) { return false; }  // 不能有载荷
             if (m_PlayerLoaded) { return true; }
@@ -446,6 +462,10 @@ void PlaySession::RunPlayLoop() {
         if (IsPlayerReady() && Clock::now() >= m_NextPlayerSync) {
             m_NextPlayerSync = Clock::now() + PlayerSyncInterval;
             if (!m_PlayerReplication.Sync(m_Outbox, m_Players, *m_EntityId, m_View)) { return; }
+            if (m_PlayerReplication.HasVisibleDrops() && !m_GameResult.valid() && m_DeferredPackets.empty() &&
+                !SubmitGameCommand(GameLoop::CollectNearby{})) {  // 每一轮都判断一次是否可以吸附物品
+                return;
+            }
         }
         if (!CheckPlayReadDeadlines(Clock::now(), PacketDeadline)) { return; }
 

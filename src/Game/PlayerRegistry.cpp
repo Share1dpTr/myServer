@@ -50,19 +50,41 @@ void PlayerRegistry::PublishState(const std::int32_t a_EntityId, const PlayerPos
     ++m_Revision;
 }
 
-bool PlayerRegistry::SpawnDrop(const PlayerPose& a_Pose, HotbarItem a_Stack) {
-    DroppedItem Drop{{}, a_Pose, a_Stack};
+bool PlayerRegistry::SpawnDrop(const PlayerPose& a_Pose, HotbarItem a_Stack, std::uint64_t a_Tick) {
+    constexpr std::uint64_t PickupDelayTicks = 40;  // 物品丢下后间隔固定Ticks后才可以捡起
+    DroppedItem             Drop{{}, a_Pose, a_Stack, a_Tick + PickupDelayTicks};
     if (getrandom(Drop.Uuid.data(), Drop.Uuid.size(), 0) != static_cast<ssize_t>(Drop.Uuid.size())) { return false; }
     Drop.Uuid[6] = (Drop.Uuid[6] & 0x0f) | 0x40;
     Drop.Uuid[8] = (Drop.Uuid[8] & 0x3f) | 0x80;
 
     const std::lock_guard Lock(m_Mutex);
-    // Drops are session-independent and not yet collected. Bound their world-wide memory use.
+    // 限制全世界同时存在的掉落物数量。
     constexpr std::size_t MaxDrops = 4096;
     if (m_Drops.size() >= MaxDrops || m_NextEntityId > std::numeric_limits<std::int32_t>::max()) { return false; }
     m_Drops.emplace(static_cast<std::int32_t>(m_NextEntityId++), Drop);
     ++m_Revision;
     return true;
+}
+
+bool PlayerRegistry::CollectNearby(const PlayerPose& a_Pose, CreativeHotbar& a_Hotbar, std::uint64_t a_Tick) {
+    constexpr double      Reach = 1.5;
+    const std::lock_guard Lock(m_Mutex);
+    bool                  Changed = false;
+    std::erase_if(m_Drops, [&](auto& Entry) {
+        auto&        Drop = Entry.second;
+        const double Dx   = Drop.Pose.X - a_Pose.X;
+        const double Dy   = Drop.Pose.Y - a_Pose.Y;
+        const double Dz   = Drop.Pose.Z - a_Pose.Z;
+
+        // 不能早于可拾取Tick时间和超距离拾取
+        if (a_Tick < Drop.PickupTick || Dx * Dx + Dy * Dy + Dz * Dz > Reach * Reach) { return false; }
+        const auto Remaining = a_Hotbar.Insert(Drop.Stack);
+        Changed |= Remaining != Drop.Stack.Count;
+        Drop.Stack.Count = Remaining;
+        return Remaining == 0;
+    });
+    if (Changed) { ++m_Revision; }
+    return Changed;
 }
 
 std::optional<PlayerRegistry::Snapshot> PlayerRegistry::SnapshotIfChanged(const std::optional<std::uint64_t> a_KnownRevision,

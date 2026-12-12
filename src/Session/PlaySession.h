@@ -109,10 +109,10 @@ class PlaySession {
     bool HandleKeepAliveResponse(std::span<const std::uint8_t> a_Payload, KeepAliveState& a_KeepAlive);
     bool HandleChunkBatchReceived(std::span<const std::uint8_t> a_Payload);
     bool HandlePlayerMovement(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload);  // 更新玩家位置`m_Pose`
-    bool HandleBlockDigging(std::span<const std::uint8_t> a_Payload);
+    bool HandlePlayerAction(std::span<const std::uint8_t> a_Payload);
     bool HandlePickItemFromBlock(std::span<const std::uint8_t> a_Payload);
 
-    bool HandleSetCarriedItem(std::span<const std::uint8_t> a_Payload);
+    bool HandleHotbarSlotSelection(std::span<const std::uint8_t> a_Payload);
     bool HandleSetCreativeSlot(std::span<const std::uint8_t> a_Payload);
     bool HandleBlockPlacement(std::span<const std::uint8_t> a_Payload);
     bool DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const std::uint8_t> a_Payload);

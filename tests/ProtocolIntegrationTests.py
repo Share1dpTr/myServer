@@ -284,6 +284,33 @@ class ProtocolIntegrationTests(unittest.TestCase):
             enter(reconnected, "Dropper", identity)
             self.assertEqual(dict(read_drop(reconnected) for _ in dropped), dropped)
 
+            # No movement is needed after the pickup delay. Both drops must disappear
+            # and the authoritative slot must finish at exactly 32, not 31 or 33.
+            removed = set()
+            count = 0
+            reconnected.settimeout(5)
+            while removed != set(dropped) or count != 32:
+                packet = read_packet(reconnected)
+                if packet[0] == 0x4b:
+                    self.assertEqual(packet[1], 1)
+                    entity_id, _ = decode_varint(packet, 2)
+                    self.assertIn(entity_id, dropped)
+                    self.assertNotIn(entity_id, removed)
+                    removed.add(entity_id)
+                else:
+                    self.assertEqual(packet[:2], b"\x6a\x00")
+                    self.assertEqual(packet[3:], b"\x1c\x00\x00")
+                    self.assertGreater(packet[2], count)
+                    count = packet[2]
+            reconnected.shutdown(socket.SHUT_WR)
+            self.assertEqual(reconnected.recv(1), b"")
+
+        with self._connect() as saved:
+            self._enter_play(saved, "Dropper", identity)
+            for _ in PLAY_INITIALIZATION_PACKET_IDS:
+                read_packet(saved)
+            self.assertEqual(read_packet(saved), b"\x6a\x00\x20\x1c\x00\x00")
+
         # This test's dropped entities are intentionally not persisted.
         cls = type(self)
         cls.server.terminate()

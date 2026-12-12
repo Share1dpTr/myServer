@@ -34,11 +34,13 @@ class PlayerReplication {
      */
     [[nodiscard]] bool Sync(PlayOutbox& a_Outbox, const PlayerRegistry& a_Players, const std::int32_t a_ViewerId, const ChunkView& a_View);
 
+    bool HasVisibleDrops() const { return !m_VisibleDrops.empty(); }
+
     // 触发强制同步
     void InvalidateVisibility();
 
    private:
-    std::unordered_set<std::int32_t>                 m_VisibleDrops;
+    std::unordered_map<std::int32_t, std::uint32_t>  m_VisibleDrops;  // 已发送的实体 ID 和数量
     std::unordered_map<std::int32_t, PlayerSnapshot> m_VisiblePlayers;      // 本连接可见的玩家状态
     std::optional<std::uint64_t>                     m_SeenPlayerRevision;  // 修订号，每次同步都要从 `PlayerRegistry` 获取；空值表示下次强制同步。
 };

@@ -45,18 +45,24 @@ bool PlayerReplication::Sync(PlayOutbox& a_Outbox, const PlayerRegistry& a_Playe
             if (!a_Outbox.Enqueue(Protocol774::BuildMainHandEquipmentPayload(EntityId, Player.MainHand))) { return false; }
         }
     }
-    std::unordered_set<std::int32_t> VisibleDrops;
+
+    // 更新凋落物
+    decltype(m_VisibleDrops) VisibleDrops;
     for (const auto& [Id, Drop] : Snapshot->Drops) {
         if (!a_View.HasSentChunk(ChunkFromPosition(Drop.Pose.X, Drop.Pose.Z))) { continue; }
-        VisibleDrops.insert(Id);
-        if (m_VisibleDrops.contains(Id)) { continue; }
-        if (!a_Outbox.Enqueue(Protocol774::BuildSpawnDropPayload(Id, Drop)) ||
-            !a_Outbox.Enqueue(Protocol774::BuildDropMetadata(Id, Drop.Stack))) { return false; }
+        VisibleDrops.emplace(Id, Drop.Stack.Count);
+        const auto Previous = m_VisibleDrops.find(Id);
+        if (Previous == m_VisibleDrops.end()) {
+            if (!a_Outbox.Enqueue(Protocol774::BuildSpawnDropPayload(Id, Drop))) { return false; }
+        } else if (Previous->second == Drop.Stack.Count) {
+            continue;
+        }
+        if (!a_Outbox.Enqueue(Protocol774::BuildDropMetadata(Id, Drop.Stack))) { return false; }
     }
-    for (const auto Id : m_VisibleDrops) {
+    for (const auto& [Id, Count] : m_VisibleDrops) {
         if (!VisibleDrops.contains(Id) && !a_Outbox.Enqueue(Protocol774::BuildRemoveEntityPayload(Id))) { return false; }
     }
-    m_VisibleDrops = std::move(VisibleDrops);
+    m_VisibleDrops       = std::move(VisibleDrops);
     m_VisiblePlayers     = std::move(Players);
     m_SeenPlayerRevision = Snapshot->Revision;
     return true;

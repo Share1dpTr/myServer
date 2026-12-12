@@ -9,8 +9,8 @@
 
 namespace Protocol774 {
 
-inline constexpr std::uint32_t ServerboundSetCarriedItem  = 0x34;
-inline constexpr std::uint32_t ServerboundSetCreativeSlot = 0x37;
+inline constexpr std::uint32_t ServerboundSelectHotbarSlot = 0x34;
+inline constexpr std::uint32_t ServerboundSetCreativeSlot  = 0x37;
 
 //! 创造模式快捷栏位(目前只支持快捷栏上的指定物品)
 struct CreativeSlotUpdate {

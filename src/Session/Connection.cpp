@@ -7,6 +7,7 @@
 #include "../Protocol/PacketWriter.h"
 #include "ConfigurationData.h"
 #include "PlaySession.h"
+#include "SessionPackets.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -44,6 +45,7 @@ constexpr std::uint32_t ServerboundPingRequest   = 0x01;
 constexpr std::uint32_t ClientboundStatusResponse = 0x00;
 constexpr std::uint32_t ClientboundPong           = 0x01;
 constexpr std::uint32_t ClientboundLoginSuccess   = 0x02;
+constexpr std::uint32_t ClientboundSetCompression = 0x03;
 
 constexpr std::uint32_t ServerboundConfigurationSettings      = 0x00;  // 客户端向服务器发送配置设置数据包
 constexpr std::uint32_t ServerboundConfigurationCustomPayload = 0x02;
@@ -69,13 +71,15 @@ Connection::Connection(int                                      a_Socket,
                        std::shared_ptr<const ConfigurationData> a_ConfigurationData,
                        std::shared_ptr<World>                   a_World,
                        std::shared_ptr<PlayerRegistry>          a_Players,
-                       std::shared_ptr<GameLoop>                a_Game)
+                       std::shared_ptr<GameLoop>                a_Game,
+                       std::shared_ptr<SessionPackets>          a_Packets)
     : m_Socket(a_Socket),
       m_StatusIcon(std::move(a_StatusIcon)),
       m_ConfigurationData(std::move(a_ConfigurationData)),
       m_World(std::move(a_World)),
       m_Players(std::move(a_Players)),
-      m_Game(std::move(a_Game)) {}
+      m_Game(std::move(a_Game)),
+      m_Packets(std::move(a_Packets)) {}
 
 Connection::~Connection() {
     if (m_Socket >= 0) { close(m_Socket); }
@@ -173,19 +177,25 @@ bool Connection::SendLoginSuccess(const std::string& a_Username, const std::arra
     AppendVarInt(Payload, static_cast<std::uint32_t>(a_Username.size()));
     Payload.insert(Payload.end(), a_Username.begin(), a_Username.end());
     AppendVarInt(Payload, LoginSuccessProfilePropertyCount);  // No profile properties in offline mode.
-    return PacketWriter::Send(m_Socket, Payload);
+    return PacketWriter::Send(m_Socket, Payload, m_Packets->Framing);
 }
 
 bool Connection::HandleLogin(PlayerProfile& a_Profile) {
-    PacketReader Reader;
+    PacketReader StartReader;
+    const auto   Start = StartReader.ReadBlocking(m_Socket);
+    if (!Start || Start->Id != ServerboundLoginStart || !ParseLoginStart(Start->Payload, a_Profile.Username, a_Profile.Uuid)) { return false; }
 
-    if (const auto Start = Reader.ReadBlocking(m_Socket); !Start || (Start->Id != ServerboundLoginStart) ||
-                                                          !ParseLoginStart(Start->Payload, a_Profile.Username, a_Profile.Uuid) ||
-                                                          !SendLoginSuccess(a_Profile.Username, a_Profile.Uuid)) {
-        return false;
+    // Set Compression 自身仍为旧格式。从 Login Success 开始，两个方向都使用协商后的格式。
+    if (m_Packets->Framing.CompressionEnabled()) {
+        std::vector<std::uint8_t> Payload;
+        AppendVarInt(Payload, ClientboundSetCompression);
+        AppendVarInt(Payload, static_cast<std::uint32_t>(m_Packets->Framing.CompressionThreshold));
+        if (!PacketWriter::Send(m_Socket, Payload)) { return false; }
     }
+    if (!SendLoginSuccess(a_Profile.Username, a_Profile.Uuid)) { return false; }
 
     // Login Success 后客户端会发送 Login Acknowledged。
+    PacketReader Reader(m_Packets->Framing);
     if (const auto Ack = Reader.ReadBlocking(m_Socket); !Ack || (Ack->Id != ServerboundLoginAcknowledged) || !Ack->Payload.empty()) { return false; }
 
     return true;
@@ -234,12 +244,13 @@ bool Connection::IsConfigurationBrandPayload(std::span<const std::uint8_t> a_Pay
 }
 
 bool Connection::HandleConfiguration() {
-    if (m_ConfigurationData == nullptr || !PacketWriter::Send(m_Socket, m_ConfigurationData->GetFeatureFlagsPacket()) ||
-        !PacketWriter::Send(m_Socket, m_ConfigurationData->GetSelectKnownPacksPacket())) {
+    const auto Send = [this](const auto& a_Packet) { return PacketWriter::Send(m_Socket, a_Packet, m_Packets->Framing); };
+    if (m_ConfigurationData == nullptr || !Send(m_ConfigurationData->GetFeatureFlagsPacket()) ||
+        !Send(m_ConfigurationData->GetSelectKnownPacksPacket())) {
         return false;
     }
 
-    PacketReader Reader;
+    PacketReader Reader(m_Packets->Framing);
     bool         ReceivedKnownPacksResponse = false;  // 是否收到客户端的已知资源包选择响应。
 
     while (const auto Packet = Reader.ReadBlocking(m_Socket)) {
@@ -264,12 +275,9 @@ bool Connection::HandleConfiguration() {
 
     if (!ReceivedKnownPacksResponse) { return false; }
     for (const auto& RegistryPacket : m_ConfigurationData->GetRegistryDataPackets()) {
-        if (!PacketWriter::Send(m_Socket, RegistryPacket)) { return false; }
+        if (!Send(RegistryPacket)) { return false; }
     }
-    if (!PacketWriter::Send(m_Socket, m_ConfigurationData->GetTagsPacket()) ||
-        !PacketWriter::Send(m_Socket, m_ConfigurationData->GetFinishConfigurationPacket())) {
-        return false;
-    }
+    if (!Send(m_ConfigurationData->GetTagsPacket()) || !Send(m_ConfigurationData->GetFinishConfigurationPacket())) { return false; }
 
     const auto Ack = Reader.ReadBlocking(m_Socket);
     return Ack && (Ack->Id == ServerboundFinishConfiguration) && Ack->Payload.empty();
@@ -300,6 +308,6 @@ void Connection::Handle() {
     PlayerProfile Profile{};
     if (!HandleLogin(Profile)) { return; }
     if (!HandleConfiguration()) { return; }
-    PlaySession Session(m_Socket, *m_World, *m_Players, *m_Game, std::move(Profile));
+    PlaySession Session(m_Socket, *m_World, *m_Players, *m_Game, std::move(Profile), *m_Packets);
     Session.Run();
 }

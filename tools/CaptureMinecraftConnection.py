@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import uuid
+import zlib
 from collections import deque
 from datetime import datetime, timezone
 
@@ -27,7 +28,7 @@ STATUS_NAMES = {
 }
 LOGIN_NAMES = {
     "client": {0x00: "Login Start", 0x01: "Encryption Response", 0x03: "Login Acknowledged"},
-    "server": {0x00: "Login Disconnect", 0x01: "Encryption Request", 0x02: "Login Success"},
+    "server": {0x00: "Login Disconnect", 0x01: "Encryption Request", 0x02: "Login Success", 0x03: "Set Compression"},
 }
 CONFIGURATION_NAMES = {
     "client": {
@@ -70,6 +71,34 @@ PLAY_NAMES = {
 }
 STATE_NAMES = {1: "Status", 2: "Login", 3: "Transfer"}
 MAX_CAPTURE_PACKET_SIZE = 1024 * 1024
+
+
+def compression_threshold(payload):
+    _, offset = minecraft.decode_varint(payload, 0)
+    threshold, offset = minecraft.decode_varint(payload, offset)
+    if offset != len(payload):
+        raise ValueError("trailing data in Set Compression")
+    return threshold if threshold < 2**31 else threshold - 2**32
+
+
+def decode_compressed_frames(packets, start, threshold):
+    # The frame parser read Data Length in place of the packet ID. Recover the
+    # actual ID without changing the timestamp of the last byte on the wire.
+    for index in range(start, len(packets)):
+        timestamp, record, _, body = packets[index]
+        size, offset = minecraft.decode_varint(body, 0)
+        payload = body[offset:]
+        if size:
+            if not threshold <= size <= MAX_CAPTURE_PACKET_SIZE:
+                raise ValueError(f"invalid uncompressed packet length: {size}")
+            stream = zlib.decompressobj()
+            payload = stream.decompress(payload, size + 1)
+            if not stream.eof or stream.unused_data or len(payload) != size:
+                raise ValueError("invalid compressed packet")
+        elif len(payload) > MAX_CAPTURE_PACKET_SIZE:
+            raise ValueError("oversized uncompressed packet")
+        packet_id, _ = minecraft.decode_varint(payload, 0)
+        packets[index] = (timestamp, record, packet_id, payload)
 
 
 def decode_boolean(payload, offset):
@@ -148,6 +177,9 @@ def decode_packet_fields(payload, packet_id, direction, state):
                 raise ValueError("Login Start must contain a 16-byte UUID")
             player_uuid = uuid.UUID(bytes=payload[offset:])
             return [f"username={username!r}", f"uuid={str(player_uuid)!r}"]
+
+        if state == "Login" and direction == "server" and packet_id == 3:
+            return [f"threshold={compression_threshold(payload)}"]
 
         if state == "Login" and direction == "server" and packet_id == 2:
             if len(payload) - offset < 16:
@@ -611,13 +643,19 @@ def analyze_capture(capture_path, port):
         try:
             client_packets = minecraft.parse_frames_with_timestamps(client_segments)
             server_packets = minecraft.parse_frames_with_timestamps(server_segments)
-        except ValueError as error:
+            handshake = minecraft.get_handshake_state([(pid, data) for _, _, pid, data in client_packets[:1]])
+            # This server's offline login has only Handshake + Login Start on
+            # the client side before the server sends Set Compression.
+            if handshake == (774, 2) and server_packets and server_packets[0][2] == 0x03:
+                threshold = compression_threshold(server_packets[0][3])
+                if threshold >= 0:
+                    decode_compressed_frames(server_packets, 1, threshold)
+                    decode_compressed_frames(client_packets, 2, threshold)
+        except (ValueError, zlib.error) as error:
             lines.append(f"Could not decode {client[0]}:{client[1]} -> {server[0]}:{server[1]}: {error}")
-            lines.append("The capture may be incomplete, encrypted, or compressed.")
+            lines.append("The capture may be incomplete, encrypted, or malformed.")
             continue
 
-        handshake_packets = [(packet_id, payload) for _, _, packet_id, payload in client_packets]
-        handshake = minecraft.get_handshake_state(handshake_packets)
         play_start_order = next(
             (
                 (timestamp_ns, record_index)

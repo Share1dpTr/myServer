@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "Protocol/PacketFraming.h"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -12,7 +14,7 @@ class ConfigurationData;
 
 class Server {
    public:
-    Server(std::uint16_t a_Port, std::string a_ConfigurationSnapshotPath, std::string a_WorldDirectory);
+    Server(std::uint16_t a_Port, std::string a_ConfigurationSnapshotPath, std::string a_WorldDirectory, PacketFraming a_Framing);
     ~Server();
 
     Server(const Server&)            = delete;
@@ -39,4 +41,5 @@ class Server {
     std::string   m_StatusIcon;
     std::string   m_ConfigurationSnapshotPath;
     std::string   m_WorldDirectory;
+    PacketFraming m_Framing;
 };

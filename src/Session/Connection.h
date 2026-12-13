@@ -8,6 +8,7 @@
 #include <string>
 
 class ConfigurationData;
+class SessionPackets;
 class PlayerRegistry;
 class GameLoop;
 struct PlayerProfile;
@@ -23,7 +24,8 @@ class Connection {
                std::shared_ptr<const ConfigurationData> a_ConfigurationData,
                std::shared_ptr<World>                   a_World,
                std::shared_ptr<PlayerRegistry>          a_Players,
-               std::shared_ptr<GameLoop>                a_Game);
+               std::shared_ptr<GameLoop>                a_Game,
+               std::shared_ptr<SessionPackets>          a_Packets);
     ~Connection();
 
     Connection(const Connection&)            = delete;
@@ -69,4 +71,5 @@ class Connection {
     std::shared_ptr<World>                   m_World;
     std::shared_ptr<PlayerRegistry>          m_Players;
     std::shared_ptr<GameLoop>                m_Game;
+    std::shared_ptr<SessionPackets>          m_Packets;
 };

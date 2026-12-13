@@ -1,7 +1,6 @@
 #include "PlaySession.h"
 
 #include "../Game/BlockInteraction.h"
-#include "../Protocol/ChunkDataSerializer.h"
 #include "../Protocol/CreativeInventoryDecoder.h"
 #include "../Protocol/PacketDecoding.h"
 #include "../Protocol/PacketReader.h"
@@ -12,6 +11,7 @@
 #include "../World/BlockUpdateSubscription.h"
 #include "../World/FlatWorld.h"
 #include "../World/World.h"
+#include "SessionPackets.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -76,8 +76,20 @@ class PlaySession::PlayWakeup final : public BlockUpdateSubscription::Wakeup {
     const int m_Fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 };
 
-PlaySession::PlaySession(int a_Socket, World& a_World, PlayerRegistry& a_Players, GameLoop& a_Game, PlayerProfile a_Profile)
-    : m_Socket(a_Socket), m_World(a_World), m_Players(a_Players), m_Game(a_Game), m_Username(a_Profile.Username) {
+PlaySession::PlaySession(int             a_Socket,
+                         World&          a_World,
+                         PlayerRegistry& a_Players,
+                         GameLoop&       a_Game,
+                         PlayerProfile   a_Profile,
+                         SessionPackets& a_Packets)
+    : m_Socket(a_Socket),
+      m_World(a_World),
+      m_Players(a_Players),
+      m_Game(a_Game),
+      m_Packets(a_Packets),
+      m_Username(a_Profile.Username),
+      m_Outbox(a_Packets.Framing),
+      m_ChunkOutbox(a_Packets.Framing) {
     if (const auto Joined = m_Game.Join(a_Profile)) {
         m_EntityId      = Joined->EntityId;
         m_Pose          = Joined->Pose;
@@ -85,7 +97,7 @@ PlaySession::PlaySession(int a_Socket, World& a_World, PlayerRegistry& a_Players
     } else {
         const auto Reason =
             m_Players.IsRegistered(a_Profile) ? "A player with this identity is already logged in." : "The server could not admit this player.";
-        (void)PacketWriter::Send(m_Socket, Protocol774::BuildPlayDisconnectPayload(Reason));
+        (void)PacketWriter::Send(m_Socket, Protocol774::BuildPlayDisconnectPayload(Reason), m_Packets.Framing);
     }
 }
 
@@ -192,7 +204,7 @@ bool PlaySession::QueueChunkBatchSlice() {
         const auto Coordinates = Batch.Chunks[Batch.NextToQueue];
         const auto Chunk       = m_World.GetChunkSnapshot(Coordinates, m_View.HasSentChunk(Coordinates) ? m_BlockUpdates.get() : nullptr);
 
-        if (!m_ChunkOutbox.Enqueue(Protocol774::SerializeChunk(Chunk), [this] { ++m_ChunkBatch->Written; })) { return false; }
+        if (!m_ChunkOutbox.EnqueueFrame(m_Packets.FrameChunk(Chunk), [this] { ++m_ChunkBatch->Written; })) { return false; }
         ++Batch.NextToQueue;
     }
     if (Batch.NextToQueue < Batch.Chunks.size()) { return true; }  // 批次未填满
@@ -432,7 +444,7 @@ bool PlaySession::DispatchPlayPacket(std::uint32_t a_PacketId, std::span<const s
 
 void PlaySession::RunPlayLoop() {
     KeepAliveState KeepAlive{Clock::now() + KeepAliveInterval, std::nullopt};
-    PacketReader   Reader;
+    PacketReader   Reader(m_Packets.Framing);
     auto           PacketDeadline = Clock::time_point::max();
     auto           IdleDeadline   = Clock::now() + PlayIdleTimeout;
 
@@ -470,7 +482,7 @@ void PlaySession::RunPlayLoop() {
         if (!CheckPlayReadDeadlines(Clock::now(), PacketDeadline)) { return; }
 
         // 预留一帧的空间；队列拥塞时让 TCP 暂存后续输入，游戏结果会唤醒会话继续读。
-        const bool CanRead = m_DeferredPackets.size() < MaxDeferredPackets && m_DeferredBytes <= MaxDeferredBytes - PacketReader::MaxPacketSize;
+        const bool CanRead = m_DeferredPackets.size() < MaxDeferredPackets && m_DeferredBytes <= MaxDeferredBytes - PacketFraming::MaxPacketSize;
         if (CanRead) {
             switch (Reader.Read(m_Socket, MSG_DONTWAIT)) {
                 case PacketReader::Result::Progress:

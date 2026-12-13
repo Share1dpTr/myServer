@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 project(myServer LANGUAGES CXX)
 
 find_package(Threads REQUIRED)
+find_package(ZLIB 1.2.9 REQUIRED) # uncompress2
 
 add_executable(myServer
 	src/main.cpp
@@ -21,6 +22,7 @@ add_executable(myServer
 	src/Session/PlayOutbox.cpp
 	src/Session/PlaySession.cpp
 	src/Session/PlayerReplication.cpp
+	src/Session/SessionPackets.cpp
 	src/Protocol/PlayerActionDecoder.cpp
 	src/Protocol/PlayerEntityEncoder.cpp
 	src/Protocol/PlayerMovementDecoder.cpp
@@ -32,7 +34,7 @@ add_executable(myServer
 	src/World/World.cpp
 )
 target_compile_features(myServer PRIVATE cxx_std_20)
-target_link_libraries(myServer PRIVATE Threads::Threads)
+target_link_libraries(myServer PRIVATE Threads::Threads ZLIB::ZLIB)
 
 configure_file(favicon.png favicon.png COPYONLY)
 if(EXISTS "${PROJECT_SOURCE_DIR}/data/registry-774.snapshot")
@@ -76,12 +78,14 @@ if(BUILD_TESTING)
 	add_test(NAME ChunkDataSerializerTests COMMAND ChunkDataSerializerTests)
 	add_executable(PlayOutputTests
 		tests/PlayOutputTests.cpp
+		src/Protocol/PacketReader.cpp
 		src/Protocol/PacketWriter.cpp
 		src/Session/ChunkBatchScheduler.cpp
 		src/Session/PlayOutbox.cpp
 	)
 	target_compile_features(PlayOutputTests PRIVATE cxx_std_20)
 	target_include_directories(PlayOutputTests PRIVATE src)
+	target_link_libraries(PlayOutputTests PRIVATE ZLIB::ZLIB)
 	add_test(NAME PlayOutputTests COMMAND PlayOutputTests)
 	add_test(
 		NAME ProtocolIntegrationTests

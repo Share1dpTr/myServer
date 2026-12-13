@@ -10,9 +10,11 @@ import tempfile
 import time
 import unittest
 import uuid
+import zlib
 
 
 PROTOCOL_VERSION = 774
+DEFAULT_THRESHOLD = 256
 PLAY_INITIALIZATION_PACKET_IDS = [0x30, 0x3E, 0x46, 0x5F, 0x26, 0x5C]
 SERVER_EXECUTABLE = None
 SERVER_WORKING_DIRECTORY = None
@@ -51,8 +53,16 @@ def decode_varint(data, offset=0):
     raise AssertionError("VarInt is too long")
 
 
-def frame(payload):
+def raw_frame(payload):
     return encode_varint(len(payload)) + payload
+
+
+def frame(payload, threshold=DEFAULT_THRESHOLD):
+    if threshold < 0:
+        return raw_frame(payload)
+    if len(payload) < threshold:
+        return raw_frame(b"\x00" + payload)
+    return raw_frame(encode_varint(len(payload)) + zlib.compress(payload))
 
 
 def pack_block_position(x, y, z):
@@ -88,7 +98,7 @@ def read_exact(connection, size):
     return bytes(result)
 
 
-def read_packet(connection):
+def read_raw_packet(connection):
     length = 0
     shift = 0
     for index in range(5):
@@ -104,6 +114,28 @@ def read_packet(connection):
         shift += 7
 
     raise AssertionError("Packet length VarInt is too long")
+
+
+def read_packet(connection, threshold=DEFAULT_THRESHOLD):
+    return decode_packet(read_raw_packet(connection), threshold)
+
+
+def decode_packet(body, threshold):
+    if threshold < 0:
+        return body
+    size, offset = decode_varint(body)
+    data = body[offset:]
+    if not size:
+        if not data or len(data) >= threshold:
+            raise AssertionError("Invalid uncompressed packet size")
+        return data
+    if not threshold <= size <= 1024 * 1024:
+        raise AssertionError(f"Invalid declared packet size: {size}")
+    stream = zlib.decompressobj()
+    packet = stream.decompress(data, size + 1)
+    if not stream.eof or stream.unused_data or len(packet) != size:
+        raise AssertionError("Expected exactly one complete zlib stream of the declared size")
+    return packet
 
 
 def extract_chunk_data(chunk_packet):
@@ -130,7 +162,7 @@ def make_handshake(port, next_state, protocol=PROTOCOL_VERSION):
         + struct.pack(">H", port)
         + encode_varint(next_state)
     )
-    return frame(payload)
+    return raw_frame(payload)
 
 
 def make_configuration_settings():
@@ -212,9 +244,12 @@ class ProtocolIntegrationTests(unittest.TestCase):
         cls._start_server()
 
     @classmethod
-    def _start_server(cls):
+    def _start_server(cls, threshold=None):
+        args = [cls.executable, str(cls.port), cls.snapshot_path, f"{cls.snapshot_directory.name}/world"]
+        if threshold is not None:
+            args.append(str(threshold))
         cls.server = subprocess.Popen(
-            [cls.executable, str(cls.port), cls.snapshot_path, f"{cls.snapshot_directory.name}/world"],
+            args,
             cwd=cls.working_directory,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -517,35 +552,41 @@ class ProtocolIntegrationTests(unittest.TestCase):
         return connection
 
     def _read_status(self, connection):
-        response = read_packet(connection)
+        response = read_raw_packet(connection)
         packet_id, offset = decode_varint(response)
         self.assertEqual(packet_id, 0)
         json_length, offset = decode_varint(response, offset)
         self.assertEqual(offset + json_length, len(response))
         return json.loads(response[offset:].decode("utf-8"))
 
-    def _read_configuration_start(self, connection):
-        self.assertEqual(read_packet(connection), self.configuration_packets[0])
-        self.assertEqual(read_packet(connection), self.configuration_packets[1])
+    def _read_configuration_start(self, connection, threshold=DEFAULT_THRESHOLD):
+        self.assertEqual(read_packet(connection, threshold), self.configuration_packets[0])
+        self.assertEqual(read_packet(connection, threshold), self.configuration_packets[1])
 
-    def _enter_play(self, connection, username="Alex", player_uuid=None):
+    def _login(self, connection, login_start, threshold=DEFAULT_THRESHOLD):
+        connection.sendall(make_handshake(self.port, next_state=2) + raw_frame(login_start))
+        if threshold >= 0:
+            self.assertEqual(read_raw_packet(connection), b"\x03" + encode_varint(threshold))
+        success = read_packet(connection, threshold)
+        self.assertEqual(success[0], 0x02)
+        return success
+
+    def _enter_play(self, connection, username="Alex", player_uuid=None, threshold=DEFAULT_THRESHOLD):
         if player_uuid is None:
             player_uuid = uuid.uuid4().bytes
-        connection.sendall(make_handshake(self.port, next_state=2))
-        connection.sendall(frame(b"\x00" + encode_string(username) + player_uuid))
-        self.assertEqual(read_packet(connection)[0], 0x02)
-        connection.sendall(frame(b"\x03"))
-        self._read_configuration_start(connection)
-        connection.sendall(frame(make_known_pack_packet(0x07, [])))
+        self._login(connection, b"\x00" + encode_string(username) + player_uuid, threshold)
+        connection.sendall(frame(b"\x03", threshold))
+        self._read_configuration_start(connection, threshold)
+        connection.sendall(frame(make_known_pack_packet(0x07, []), threshold))
         for expected_packet in self.configuration_packets[2:]:
-            self.assertEqual(read_packet(connection), expected_packet)
-        connection.sendall(frame(b"\x03"))
+            self.assertEqual(read_packet(connection, threshold), expected_packet)
+        connection.sendall(frame(b"\x03", threshold))
 
-    def _read_chunk_batch(self, connection, count=None):
-        self.assertEqual(read_packet(connection), b"\x0c")
+    def _read_chunk_batch(self, connection, count=None, threshold=DEFAULT_THRESHOLD):
+        self.assertEqual(read_packet(connection, threshold), b"\x0c")
         packets = []
         while True:
-            packet = read_packet(connection)
+            packet = read_packet(connection, threshold)
             if packet[0] == 0x0B:
                 self.assertEqual(packet, b"\x0b" + encode_varint(len(packets)))
                 break
@@ -593,6 +634,66 @@ class ProtocolIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(loaded, expected_order)
 
+    def test_compression_thresholds(self):
+        cls = type(self)
+
+        def restart(threshold):
+            cls.server.terminate()
+            cls.server.communicate(timeout=3)
+            cls._start_server(threshold)
+
+        try:
+            # At threshold 2 the two-byte Known Packs reply and Teleport Confirm must
+            # be compressed, while the one-byte Login Acknowledged stays uncompressed.
+            for threshold in (-1, 0, 2):
+                with self.subTest(threshold=threshold):
+                    restart(threshold)
+                    with self._connect() as connection:
+                        self._enter_play(connection, threshold=threshold)
+                        for expected_id in PLAY_INITIALIZATION_PACKET_IDS:
+                            self.assertEqual(read_packet(connection, threshold)[0], expected_id)
+                        chunks = self._read_chunk_batch(connection, threshold=threshold)
+                        self.assertEqual(struct.unpack_from(">ii", chunks[0], 1), (0, 0))
+                        move = frame(b"\x1d" + struct.pack(">dddB", 16.0, 64.0, 0.5, 1), threshold)
+                        connection.sendall(frame(b"\x00\x01", threshold) + move[:-1])
+                        connection.sendall(move[-1:])
+                        self.assertEqual(read_packet(connection, threshold), b"\x5c\x01\x00")
+        finally:
+            restart(None)
+
+    def test_rejects_invalid_compression(self):
+        # Use a valid Login Acknowledged as the decoded payload so that a framing
+        # error cannot be hidden by a later rejection of an unknown packet ID.
+        login = b"\x00" + encode_string("BadFrame") + uuid.uuid4().bytes
+        for body in (b"\x80", b"\x00", b"\x01" + zlib.compress(b"\x03"),
+                     encode_varint(1024 * 1024 + 1) + zlib.compress(b"\x03")):
+            with self.subTest(body=body), self._connect() as connection:
+                self._login(connection, login)
+                connection.sendall(raw_frame(body))
+                self.assertEqual(connection.recv(1), b"")
+
+    def test_flat_chunk_bandwidth(self):
+        with self._connect() as connection:
+            self._enter_play(connection)
+            for _ in PLAY_INITIALIZATION_PACKET_IDS:
+                read_packet(connection)
+            self.assertEqual(read_packet(connection), b"\x0c")
+            count = wire_bytes = plain_bytes = 0
+            while True:
+                body = read_raw_packet(connection)
+                packet = decode_packet(body, DEFAULT_THRESHOLD)
+                if packet[0] == 0x0B:
+                    self.assertEqual(packet, b"\x0b" + encode_varint(count))
+                    break
+                self.assertEqual(packet[0], 0x2C)
+                count += 1
+                wire_bytes += len(raw_frame(body))
+                plain_bytes += len(raw_frame(packet))
+            # Count chunk frames only, not the batch delimiters or TCP/IP headers.
+            self.assertGreater(count, 0)
+            self.assertLess(wire_bytes, plain_bytes // 10)
+            print(f"Flat world: {count} chunk frames, {plain_bytes} B plain, {wire_bytes} B compressed")
+
     def test_status_response_includes_protocol_players_and_icon(self):
         with self._connect() as connection:
             handshake = make_handshake(self.port, next_state=1)
@@ -619,7 +720,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
     def test_status_reports_ready_players_across_disconnect_and_reconnect(self):
         def count_online():
             with self._connect() as status:
-                status.sendall(make_handshake(self.port, next_state=1) + frame(b"\x00"))
+                status.sendall(make_handshake(self.port, next_state=1) + raw_frame(b"\x00"))
                 return self._read_status(status)["players"]["online"]
 
         def expect_online(expected):
@@ -662,7 +763,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self._read_status(connection)
 
             connection.sendall(b"\x09\x01" + struct.pack(">Q", timestamp))
-            self.assertEqual(read_packet(connection), b"\x01" + struct.pack(">Q", timestamp))
+            self.assertEqual(read_raw_packet(connection), b"\x01" + struct.pack(">Q", timestamp))
 
     def test_login_and_configuration_complete(self):
         username = b"Alex_123"
@@ -670,9 +771,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
         login_start = b"\x00" + encode_varint(len(username)) + username + player_uuid
 
         with self._connect() as connection:
-            connection.sendall(make_handshake(self.port, next_state=2))
-            connection.sendall(frame(login_start))
-            response = read_packet(connection)
+            response = self._login(connection, login_start)
 
             packet_id, offset = decode_varint(response)
             self.assertEqual(packet_id, 0x02)
@@ -686,7 +785,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self.assertEqual(properties_count, 0)
             self.assertEqual(offset, len(response))
 
-            connection.sendall(b"\x01\x03")
+            connection.sendall(frame(b"\x03"))
             self._read_configuration_start(connection)
             known_pack_response = make_known_pack_packet(
                 0x07,
@@ -700,7 +799,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 self.assertEqual(read_packet(connection), expected_packet)
             self.assertEqual(read_packet(connection), self.configuration_packets[-2])
             self.assertEqual(read_packet(connection), self.configuration_packets[-1])
-            connection.sendall(b"\x01\x03")  # Finish Configuration acknowledgment.
+            connection.sendall(frame(b"\x03"))  # Finish Configuration acknowledgment.
 
             play_started = time.monotonic()
             play_packets = [read_packet(connection) for _ in PLAY_INITIALIZATION_PACKET_IDS]
@@ -1360,10 +1459,8 @@ class ProtocolIntegrationTests(unittest.TestCase):
         )
 
         with self._connect() as connection:
-            connection.sendall(make_handshake(self.port, next_state=2))
-            connection.sendall(frame(login_start))
-            read_packet(connection)  # Login Success.
-            connection.sendall(b"\x01\x03")  # Login Acknowledged.
+            self._login(connection, login_start)
+            connection.sendall(frame(b"\x03"))  # Login Acknowledged.
             self._read_configuration_start(connection)
             connection.sendall(frame(unknown_pack))
 
@@ -1377,12 +1474,10 @@ class ProtocolIntegrationTests(unittest.TestCase):
         login_start = b"\x00" + encode_varint(len(username)) + username + bytes(16)
 
         with self._connect() as connection:
-            connection.sendall(make_handshake(self.port, next_state=2))
-            connection.sendall(frame(login_start))
-            read_packet(connection)  # Login Success.
-            connection.sendall(b"\x01\x03")  # Login Acknowledged.
+            self._login(connection, login_start)
+            connection.sendall(frame(b"\x03"))  # Login Acknowledged.
             self._read_configuration_start(connection)
-            connection.sendall(b"\x01\x00")  # Settings packet is missing all fields.
+            connection.sendall(frame(b"\x00"))  # Settings packet is missing all fields.
 
             try:
                 self.assertEqual(connection.recv(1), b"")
@@ -1400,7 +1495,7 @@ class ProtocolIntegrationTests(unittest.TestCase):
 
         with self._connect() as connection:
             connection.sendall(make_handshake(self.port, next_state=2))
-            connection.sendall(frame(login_start))
+            connection.sendall(raw_frame(login_start))
             self.assertEqual(connection.recv(1), b"")
 
     def test_server_rejects_malformed_configuration_snapshot(self):

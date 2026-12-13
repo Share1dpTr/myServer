@@ -18,11 +18,12 @@
 
 class World;
 class BlockUpdateSubscription;
+class SessionPackets;  // 同一世界内共享的封帧配置和区块帧缓存
 
 // 一次 Play 会话。调用方在会话存活期间持有套接字、世界和玩家注册表。
 class PlaySession {
    public:
-    PlaySession(int a_Socket, World& a_World, PlayerRegistry& a_Players, GameLoop& a_Game, PlayerProfile a_Profile);
+    PlaySession(int a_Socket, World& a_World, PlayerRegistry& a_Players, GameLoop& a_Game, PlayerProfile a_Profile, SessionPackets& a_Packets);
     ~PlaySession();
 
     PlaySession(const PlaySession&)            = delete;
@@ -129,6 +130,7 @@ class PlaySession {
     World&          m_World;
     PlayerRegistry& m_Players;
     GameLoop&       m_Game;
+    SessionPackets& m_Packets;  // 借用 Connection 持有的实例；发送队列和写入进度仍由各会话独立维护
 
     std::optional<std::uint32_t> m_PendingTeleportId;  // 等待客户端确认的传送ID，开始时向客户端发送设置的值，只有客户端确认后才可以进行其他操作
 

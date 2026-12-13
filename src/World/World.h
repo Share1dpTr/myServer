@@ -128,6 +128,7 @@ class World {
     std::atomic<std::uint64_t>                                              m_AgeInTicks{0};
     std::optional<ChunkStorage>                                             m_Storage;  // 区块保存器
     mutable std::mutex                                                      m_Mutex;
+    std::uint64_t                                                           m_NextChunkRevision = 1;
     std::unordered_map<ChunkCoordinates, CachedChunk, ChunkCoordinatesHash> m_Chunks;
     std::unordered_map<ChunkCoordinates, Subscribers, ChunkCoordinatesHash> m_BlockUpdateSubscribers;  // 每个区块包含的订阅者
     std::deque<SandCheck>                                                   m_SandChecks;              // 按到期刻数排列

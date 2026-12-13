@@ -16,12 +16,16 @@ constexpr std::size_t WriteCallBudget = 64;
 constexpr auto        WriteTimeout    = std::chrono::seconds(15);
 }  // namespace
 
+// 将未压缩不含长度前缀的载荷压入队列
 bool PlayOutbox::Enqueue(std::span<const std::uint8_t> a_Payload, std::function<void()> a_OnWritten) {
-    if (a_Payload.size() > MaxQueuedBytes - m_QueuedBytes || m_Frames.size() >= MaxQueuedFrames) { return false; }
-    auto Bytes = PacketWriter::Frame(a_Payload);
-    if (Bytes.size() > MaxQueuedBytes - m_QueuedBytes) { return false; }
+    return EnqueueFrame(PacketWriter::Frame(a_Payload, m_Framing), std::move(a_OnWritten));
+}
 
-    m_Frames.push_back({std::move(Bytes), Clock::now() + WriteTimeout, std::move(a_OnWritten)});
+// 帧(可能压缩)压入队列
+bool PlayOutbox::EnqueueFrame(std::vector<std::uint8_t> a_Bytes, std::function<void()> a_OnWritten) {
+    if (a_Bytes.empty() || a_Bytes.size() > MaxQueuedBytes - m_QueuedBytes || m_Frames.size() >= MaxQueuedFrames) { return false; }
+
+    m_Frames.push_back({std::move(a_Bytes), Clock::now() + WriteTimeout, std::move(a_OnWritten)});
     m_QueuedBytes += m_Frames.back().Bytes.size();
     return true;
 }

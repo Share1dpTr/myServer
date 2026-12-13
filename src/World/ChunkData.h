@@ -32,6 +32,7 @@ struct ChunkData {
     explicit ChunkData(ChunkCoordinates a_Coordinates) : m_Coordinates(a_Coordinates) {}
 
     ChunkCoordinates m_Coordinates;
+    std::uint64_t    m_Revision      = 0;  // 世界分配的快照版本，0 表示尚未发布
     Biome            m_UniformBiome  = Biome::Plains;
     std::uint8_t     m_SkyLightLevel = 15;  // Uniform sky light level in [0, 15].
 

@@ -1,7 +1,9 @@
+#include "Protocol/PacketReader.h"
 #include "Protocol/PacketWriter.h"
 #include "Session/ChunkBatchScheduler.h"
 #include "Session/PlayOutbox.h"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -13,6 +15,45 @@
 #include <unistd.h>
 
 namespace {
+
+bool TestCompression(int a_Writer, int a_Reader) {
+    constexpr PacketFraming Framing{256};
+    PacketReader Reader(Framing);
+    const auto ReadFrame = [&](const std::vector<std::uint8_t>& Bytes, bool ExpectValid) {
+        if (send(a_Writer, Bytes.data(), Bytes.size(), MSG_DONTWAIT) != static_cast<ssize_t>(Bytes.size())) { return false; }
+        PacketReader::Result Result;
+        do { Result = Reader.Read(a_Reader, MSG_DONTWAIT); } while (Result == PacketReader::Result::Progress);
+        if (Result != PacketReader::Result::Complete) { return false; }
+        const auto Packet = Reader.TakePacket();
+        if (!ExpectValid) { return !Packet; }
+        return Packet && Packet->Id == 0x80 && Packet->Payload.size() == 254 &&
+               std::ranges::all_of(Packet->Payload, [](auto Byte) { return Byte == 0x42; });
+    };
+
+    // 两字节包 ID 也计入阈值。长度恰好为 256 时必须压缩，255 时只加 Data Length = 0。
+    std::vector<std::uint8_t> Payload(256, 0x42);
+    Payload[0] = 0x80;
+    Payload[1] = 0x01;
+    const auto Small = PacketWriter::Frame(std::span(Payload).first(255), Framing);
+    if (Small.size() != 258 || Small[0] != 0x80 || Small[1] != 2 || Small[2] != 0) { return false; }
+    const auto Good = PacketWriter::Frame(Payload, Framing);
+    if (Good.size() < 4 || Good.size() >= 128 || Good[1] != 0x80 || Good[2] != 2 || !ReadFrame(Good, true)) { return false; }
+
+    auto Invalid = Good;
+    ++Invalid[1];  // 声明解压长度 257，实际只有 256。
+    if (!ReadFrame(Invalid, false)) { return false; }
+    Invalid = Good;
+    Invalid.back() ^= 1;  // 校验和错误
+    if (!ReadFrame(Invalid, false)) { return false; }
+    Invalid = Good;
+    Invalid.pop_back();
+    --Invalid[0];  // 外层帧完整，zlib 流被截断
+    if (!ReadFrame(Invalid, false)) { return false; }
+    Invalid = Good;
+    Invalid.push_back(0);
+    ++Invalid[0];  // zlib 流后存在多余字节
+    return ReadFrame(Invalid, false);
+}
 
 bool TestPartialWrites(int a_Writer, int a_Reader) {
     // 让套接字在写完第一个数据包之前产生背压，不依赖定时或线程调度。
@@ -88,12 +129,14 @@ bool TestChunkAcknowledgmentStartsAfterWrite() {
 int main() {
     int Sockets[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, Sockets) != 0) { return 1; }
+    const auto CompressionPass = TestCompression(Sockets[0], Sockets[1]);
     const auto PartialWritesPass = TestPartialWrites(Sockets[0], Sockets[1]);
     close(Sockets[0]);
     close(Sockets[1]);
 
+    if (!CompressionPass) { std::cerr << "Packet compression failed threshold or zlib validation\n"; }
     if (!PartialWritesPass) { std::cerr << "Play outbox failed to resume partial writes in order\n"; }
     const auto ChunkDeadlinePass = TestChunkAcknowledgmentStartsAfterWrite();
     if (!ChunkDeadlinePass) { std::cerr << "Chunk acknowledgment deadline did not start after writing\n"; }
-    return PartialWritesPass && ChunkDeadlinePass ? 0 : 1;
+    return CompressionPass && PartialWritesPass && ChunkDeadlinePass ? 0 : 1;
 }

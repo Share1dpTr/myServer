@@ -93,6 +93,8 @@ ChunkData& World::GetOrGenerateChunk(ChunkCoordinates a_Coordinates) {
             if (Edit.Block == BlockType::Sand) { QueueSandCheck(a_Coordinates, Edit.LocalX, Edit.Y, Edit.LocalZ); }
         });
     }
+    // 更新区块后修改版本号，旧缓存失效
+    Chunk.m_Revision = m_NextChunkRevision++;
     return m_Chunks.emplace(a_Coordinates, CachedChunk{std::move(Chunk), AgeInTicks()}).first->second.Data;
 }
 
@@ -174,6 +176,7 @@ bool World::CommitBlockEdits(ChunkData&                            a_Chunk,
     }
     // 更新区块方块
     for (const auto& Edit : a_Edits) { a_Chunk.SetBlock(Edit.LocalX, Edit.Y, Edit.LocalZ, Edit.Block); }
+    a_Chunk.m_Revision = m_NextChunkRevision++;
 
     const auto Subscribers = m_BlockUpdateSubscribers.find(Coordinates);
     for (const auto& Edit : a_Edits) {
@@ -219,7 +222,7 @@ void World::RemoveBlockUpdateSubscriber(ChunkCoordinates a_Chunk, BlockUpdateSub
     assert(Subscribers != m_BlockUpdateSubscribers.end());
     Subscribers->second.erase(&a_Subscriber);
 
-        if (Subscribers->second.empty()) {
+    if (Subscribers->second.empty()) {
         m_BlockUpdateSubscribers.erase(Subscribers);
         m_Chunks.at(a_Chunk).LastUsedTick = AgeInTicks();
     }

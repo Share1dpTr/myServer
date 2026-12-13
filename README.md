@@ -10,12 +10,14 @@ Configuration packets are loaded from a snapshot extracted from a local
 vanilla 1.21.11 server capture. The snapshot contains Feature Flags, the
 `minecraft:core` Known Pack, all Registry Data packets, Tags, and
 Finish Configuration. The capture and extracted snapshot are local inputs and
-are ignored by Git. After Configuration, the server sends a flat Overworld
-with a 5x5 initial chunk area and a grass-and-dirt spawn platform in its center,
-then keeps the connection alive and answers Keep Alive packets. Additional
-chunks, movement simulation, and gameplay interactions are not implemented.
+are ignored by Git. After Configuration, the server streams a flat Overworld
+at a view distance of 8 chunks (17×17 around the player), starting at the
+center and updating the view as the player moves.
 
 ## Build and run
+
+The C++20 build requires the zlib development headers and library (1.2.9
+or newer, e.g. `zlib1g-dev` on Debian/Ubuntu).
 
 Generate the configuration snapshot from the vanilla server capture first:
 
@@ -47,6 +49,22 @@ Pass a third argument to choose another world directory:
 ```sh
 ./build/myServer 25565 data/registry-774.snapshot data/my-world
 ```
+
+The optional fourth argument is the **compression threshold in bytes**.
+The default is `256`, `0` compresses every packet after negotiation, and
+`-1` disables negotiation and keeps the original frame format:
+
+```sh
+./build/myServer 25565 data/registry-774.snapshot data/world -1
+```
+
+The server sends Set Compression before Login Success. After that, both
+directions use the compression frame format, including Configuration and Play.
+The threshold counts the packet ID and payload, not the length prefixes.
+Smaller outgoing packets carry a zero Data Length; packets at or above the
+threshold use individual zlib streams. The server limits decoded packets to
+1 MiB. Handshake and Status are unchanged. Existing configuration snapshots
+and world saves need no conversion.
 
 Each edited chunk stores its changed positions, including blocks replaced with
 air. The server applies those edits over the flat terrain on restart. A block
@@ -86,8 +104,8 @@ data is represented by a short hex preview. Press `Ctrl+C` to stop early; use
 `--duration 0` to keep capturing until interrupted.
 The pcap is saved under `build/` by default. On Linux, capturing may require
 tcpdump permissions. Use only on connections you are authorized to inspect.
-This helper is intended for the server's unencrypted, uncompressed protocol-774
-test traffic; it cannot decode post-login encryption or packet compression.
+This helper handles the server's unencrypted protocol-774 traffic with or
+without compression. Capture from the handshake so it can detect Set Compression.
 
 If the Minecraft client runs outside the server VM, do not capture on `lo`.
 Inside the VM, list its network interfaces and IPv4 addresses:
@@ -120,6 +138,9 @@ snapshot into the build directory.
 - `src/Server.cpp` owns the listening socket and loads the server icon.
 - `src/Session/Connection.cpp` owns the client socket and handles Handshake, Status, Login,
   and Configuration. After Finish Configuration is acknowledged, it starts a Play session.
+- `src/Protocol/PacketFraming.h` defines the framing settings used by the packet reader,
+  writer and Play queues. `src/Session/SessionPackets.cpp` caches compressed chunk
+  frames by world snapshot revision, up to 1,024 entries of at most 4 KiB each.
 - `src/Session/PlaySession.cpp` runs the per-client Play loop, including chunk
   streaming, block interactions, and player visibility. The same directory holds
   the connection’s chunk view and batch scheduler. Both stages use
@@ -147,6 +168,7 @@ ctest --test-dir build --output-on-failure
 ```
 
 The automated integration test uses a small synthetic snapshot to verify
-packet order, Known Packs selection, Registry Data forwarding, Tags, the
+compression negotiation, chunk transfer sizes, packet order, Known Packs
+selection, Registry Data forwarding, Tags, the
 Finish Configuration acknowledgment, and the initial Play packets. It does not
 replace a real-client test against the full local snapshot.

@@ -1,18 +1,15 @@
 #pragma once
 
-#include "PacketDecoding.h"
+#include "PacketFraming.h"
 
 #include <array>
 #include <optional>
+#include <span>
 #include <vector>
 
-/**
- * [ 包长度 VarInt ][ 包 ID VarInt ][ 载荷 Payload ]
- *
- */
 class PacketReader {
    public:
-    static constexpr std::uint32_t MaxPacketSize = 1024 * 1024;
+    explicit PacketReader(PacketFraming a_Framing = {}) : m_Framing(a_Framing) {}
 
     struct PacketView {
         std::uint32_t                 Id;
@@ -37,8 +34,10 @@ class PacketReader {
     std::optional<PacketView> ReadBlocking(int a_Socket);
 
    private:
-    std::array<std::uint8_t, PacketDecoding::MaxVarIntBytes> m_Prefix{};             // 保存逐字节接收的 VarInt 长度前缀。
-    std::vector<std::uint8_t>                                m_Body;                 // 按解码出的长度存放包 ID 和载荷，缓冲区可供后续收包复用。
-    std::size_t                                              m_BytesRead   = 0;      // 当前前缀或包体已读取的字节数，切换到包体时归零。
-    bool                                                     m_ReadingBody = false;  // false 时读取长度前缀，true 时读取包体或等待取出完整包。
+    PacketFraming                                           m_Framing;
+    std::array<std::uint8_t, PacketFraming::MaxLengthBytes> m_Prefix{};
+    std::vector<std::uint8_t>                               m_Body;          // 线上帧体
+    std::vector<std::uint8_t>                               m_Uncompressed;  // 解压后复用，保证 PacketView 在下次读取前有效
+    std::size_t                                             m_BytesRead   = 0;
+    bool                                                    m_ReadingBody = false;
 };

@@ -276,6 +276,11 @@ int main() {
     constexpr ChunkCoordinates Coordinates{-1, -2};
 
     const auto Before = WorldUnderTest.GetChunkSnapshot(Coordinates);
+    if (!Before.m_Revision || Before.m_Revision != WorldUnderTest.GetChunkSnapshot(Coordinates).m_Revision ||
+        Before.m_Revision == WorldUnderTest.GetChunkSnapshot({0, 0}).m_Revision) {
+        std::cerr << "Unchanged chunks must retain distinct snapshot revisions\n";
+        return 1;
+    }
     if ((Before.m_Coordinates != Coordinates) || (Before.GetBlock(15, 63, 15) != BlockType::GrassBlock) ||
         (WorldUnderTest.GetBlock(-1, 62, -17) != BlockType::Dirt) || (WorldUnderTest.GetBlock(-1, 64, -17) != BlockType::Air)) {
         std::cerr << "Unexpected flat terrain at negative coordinates\n";
@@ -289,7 +294,7 @@ int main() {
     }
 
     const auto After = WorldUnderTest.GetChunkSnapshot(Coordinates);
-    if ((After.GetBlock(15, 63, 15) != BlockType::Air) || (Before.GetBlock(15, 63, 15) != BlockType::GrassBlock)) {
+    if (After.m_Revision == Before.m_Revision || (After.GetBlock(15, 63, 15) != BlockType::Air) || (Before.GetBlock(15, 63, 15) != BlockType::GrassBlock)) {
         std::cerr << "Chunk snapshots did not preserve their captured state\n";
         return 1;
     }

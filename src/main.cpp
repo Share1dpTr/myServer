@@ -30,12 +30,12 @@ bool ParsePort(const char* a_Text, std::uint16_t& a_Port) {
 }  // namespace
 
 /**
- * @brief 参数使用 [端口号(默认25565)] [快照映射表] [世界存档目录]
+ * @brief 参数使用 [端口号(默认25565)] [快照映射表] [世界存档目录] [压缩阈值，默认 256 字节，-1 禁用]
  *
  */
 int main(int a_Argc, char** a_Argv) {
-    if (a_Argc > 4) {
-        std::cerr << "Usage: " << a_Argv[0] << " [port] [configuration-snapshot] [world-directory]\n";
+    if (a_Argc > 5) {
+        std::cerr << "Usage: " << a_Argv[0] << " [port] [configuration-snapshot] [world-directory] [compression-threshold]\n";
         return 1;
     }
 
@@ -46,7 +46,16 @@ int main(int a_Argc, char** a_Argv) {
     }
 
     const std::string ConfigurationSnapshot = (a_Argc >= 3) ? a_Argv[2] : "data/registry-774.snapshot";
-    const std::string WorldDirectory = (a_Argc == 4) ? a_Argv[3] : "data/world";
-    Server            Server(Port, ConfigurationSnapshot, WorldDirectory);
+    const std::string WorldDirectory        = (a_Argc >= 4) ? a_Argv[3] : "data/world";
+    PacketFraming     Framing{256};
+    if (a_Argc == 5) {
+        const std::string_view Text(a_Argv[4]);
+        const auto [End, Error] = std::from_chars(Text.data(), Text.data() + Text.size(), Framing.CompressionThreshold);
+        if (Error != std::errc{} || End != Text.data() + Text.size() || Framing.CompressionThreshold < -1) {
+            std::cerr << "Compression threshold must be -1 (disabled) or a non-negative integer in bytes.\n";
+            return 1;
+        }
+    }
+    Server Server(Port, ConfigurationSnapshot, WorldDirectory, Framing);
     return Server.Run();
 }

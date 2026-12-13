@@ -7,6 +7,15 @@
 
 namespace PacketEncoding {
 
+constexpr std::uint32_t VarIntSize(std::uint32_t a_Value) {
+    std::uint32_t Size = 1;
+    while (a_Value >= 128) {
+        a_Value >>= 7;
+        ++Size;
+    }
+    return Size;
+}
+
 inline void AppendVarInt(std::vector<std::uint8_t>& a_Output, std::uint32_t a_Value) {
     do {
         auto Byte = static_cast<std::uint8_t>(a_Value & 0x7f);
@@ -54,4 +63,4 @@ inline void AppendString(std::vector<std::uint8_t>& a_Output, std::string_view a
     a_Output.insert(a_Output.end(), a_Value.begin(), a_Value.end());
 }
 
-}
+}  // namespace PacketEncoding

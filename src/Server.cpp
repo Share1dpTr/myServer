@@ -4,10 +4,11 @@
 
 #include "Server.h"
 
-#include "Session/ConfigurationData.h"
-#include "Game/PlayerRegistry.h"
 #include "Game/GameLoop.h"
+#include "Game/PlayerRegistry.h"
+#include "Session/ConfigurationData.h"
 #include "Session/Connection.h"
+#include "Session/SessionPackets.h"
 #include "World/World.h"
 
 #include <arpa/inet.h>
@@ -31,7 +32,7 @@
 
 namespace {
 
-constexpr char Base64Alphabet[]    = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+constexpr char Base64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /**
  * @brief 将字节数据编码为 Base64 字符串。
@@ -58,9 +59,12 @@ std::string EncodeBase64(const std::vector<std::uint8_t>& a_Data) {
 
 }  // namespace
 
-Server::Server(std::uint16_t a_Port, std::string a_ConfigurationSnapshotPath, std::string a_WorldDirectory)
-    : m_Port(a_Port), m_Listener(-1), m_ConfigurationSnapshotPath(std::move(a_ConfigurationSnapshotPath)),
-      m_WorldDirectory(std::move(a_WorldDirectory)) {}
+Server::Server(std::uint16_t a_Port, std::string a_ConfigurationSnapshotPath, std::string a_WorldDirectory, PacketFraming a_Framing)
+    : m_Port(a_Port),
+      m_Listener(-1),
+      m_ConfigurationSnapshotPath(std::move(a_ConfigurationSnapshotPath)),
+      m_WorldDirectory(std::move(a_WorldDirectory)),
+      m_Framing(a_Framing) {}
 
 Server::~Server() {
     if (m_Listener >= 0) { close(m_Listener); }
@@ -130,7 +134,8 @@ int Server::Run() {
     if (!StartListening()) { return 1; }
 
     const auto Players = std::make_shared<PlayerRegistry>();
-    const auto Game = std::make_shared<GameLoop>(SharedWorld, Players, PlayerStateStorage(m_WorldDirectory));
+    const auto Game    = std::make_shared<GameLoop>(SharedWorld, Players, PlayerStateStorage(m_WorldDirectory));
+    const auto Packets = std::make_shared<SessionPackets>(m_Framing);
     std::cout << Connection::VersionName << " listening on port " << m_Port << '\n';
     while (true) {
         const int ClientSocket = accept(m_Listener, nullptr, nullptr);
@@ -142,8 +147,8 @@ int Server::Run() {
         }
 
         try {
-            std::thread([ClientSocket, StatusIcon = m_StatusIcon, Configuration, SharedWorld, Players, Game]() mutable {
-                Connection Client(ClientSocket, std::move(StatusIcon), Configuration, SharedWorld, Players, Game);
+            std::thread([ClientSocket, StatusIcon = m_StatusIcon, Configuration, SharedWorld, Players, Game, Packets]() mutable {
+                Connection Client(ClientSocket, std::move(StatusIcon), Configuration, SharedWorld, Players, Game, Packets);
                 Client.Handle();
             }).detach();
         } catch (const std::system_error& Error) {

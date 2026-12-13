@@ -1,6 +1,8 @@
 #include "PacketReader.h"
+#include "PacketDecoding.h"
 
 #include <sys/socket.h>
+#include <zlib.h>
 #include <cerrno>
 
 PacketReader::Result PacketReader::Read(int a_Socket, int a_Flags) {
@@ -26,7 +28,9 @@ PacketReader::Result PacketReader::Read(int a_Socket, int a_Flags) {
 
     std::size_t   Offset = 0;
     std::uint32_t Length = 0;
-    if (!PacketDecoding::ReadVarInt(std::span(m_Prefix).first(m_BytesRead), Offset, Length) || (Length == 0) || (Length > MaxPacketSize)) {
+    // 压缩后的帧可能比原包稍大；外层仍受三字节长度前缀限制。
+    if (!PacketDecoding::ReadVarInt(std::span(m_Prefix).first(m_BytesRead), Offset, Length) || Length == 0 ||
+        (!m_Framing.CompressionEnabled() && Length > PacketFraming::MaxPacketSize)) {
         return Result::Failed;
     }
 
@@ -43,10 +47,35 @@ std::optional<PacketReader::PacketView> PacketReader::TakePacket() {
     m_BytesRead   = 0;
     m_ReadingBody = false;
 
+    // 启用解压
+    std::span<const std::uint8_t> Packet(m_Body);
+    if (m_Framing.CompressionEnabled()) {
+        std::size_t   Offset     = 0;
+        std::uint32_t DataLength = 0;
+        if (!PacketDecoding::ReadVarInt(Packet, Offset, DataLength) || DataLength > PacketFraming::MaxPacketSize) { return std::nullopt; }
+        Packet = Packet.subspan(Offset);
+        if (Packet.empty()) { return std::nullopt; }
+
+        if (DataLength == 0) {
+            // 与原版服务端一致，接受显式标为未压缩的包，但仍限制实际包体大小。
+            if (Packet.size() > PacketFraming::MaxPacketSize) { return std::nullopt; }
+        } else {
+            if (!m_Framing.ShouldCompress(DataLength)) { return std::nullopt; }
+            m_Uncompressed.resize(DataLength);
+            uLongf Written  = DataLength;
+            uLong  Consumed = Packet.size();
+            // 每帧必须恰好是一个完整的 zlib 流，且输出长度必须与声明一致。
+            if (uncompress2(m_Uncompressed.data(), &Written, Packet.data(), &Consumed) != Z_OK || Written != DataLength ||
+                Consumed != Packet.size()) {
+                return std::nullopt;
+            }
+            Packet = m_Uncompressed;
+        }
+    }
     std::size_t   Offset = 0;
     std::uint32_t Id     = 0;
-    if (!PacketDecoding::ReadVarInt(m_Body, Offset, Id)) { return std::nullopt; }
-    return PacketView{Id, std::span<const std::uint8_t>(m_Body).subspan(Offset)};
+    if (!PacketDecoding::ReadVarInt(Packet, Offset, Id)) { return std::nullopt; }
+    return PacketView{Id, Packet.subspan(Offset)};
 }
 
 std::optional<PacketReader::PacketView> PacketReader::ReadBlocking(int a_Socket) {

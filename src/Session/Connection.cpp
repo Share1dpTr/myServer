@@ -20,6 +20,8 @@
 #include <utility>
 #include <vector>
 
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -284,6 +286,12 @@ bool Connection::HandleConfiguration() {
 }
 
 void Connection::Handle() {
+    const int NoDelay = 1;
+    if (setsockopt(m_Socket, IPPROTO_TCP, TCP_NODELAY, &NoDelay, sizeof(NoDelay)) < 0) {
+        std::cerr << "Could not set TCP_NODELAY: " << std::strerror(errno) << '\n';
+        return;
+    }
+
     timeval Timeout{5, 0};
     if ((setsockopt(m_Socket, SOL_SOCKET, SO_RCVTIMEO, &Timeout, sizeof(Timeout)) < 0) ||
         (setsockopt(m_Socket, SOL_SOCKET, SO_SNDTIMEO, &Timeout, sizeof(Timeout)) < 0)) {

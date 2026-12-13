@@ -43,15 +43,17 @@ class PlaySession {
     };
 
     /**
-     * @brief 记录当前区块批次发送进度
-     * @param Chunks 本批要发送的区块坐标，按发送顺序排列
-     * @param NextToQueue 下一个要序列化并入队的区块下标
-     * @param Written 已经完整写入 socket 的区块数
+     * @brief 记录当前区块批次的准备和发送进度。
+     *
+     * 每轮只准备一部分区块。准备期间，`Frames.size()` 是下一个要处理的区块下标。
+     * 本批准备结束后，依次将开始帧、区块帧和结束帧入队，并清空 `Frames`。
      */
     struct PendingChunkBatch {
-        std::vector<ChunkCoordinates> Chunks;           // 本批要发送的区块坐标，按发送顺序排列
-        std::size_t                   NextToQueue = 0;  // 下一个要序列化并入队的区块下标
-        std::size_t                   Written     = 0;  // 已经完整写入 socket 的区块数
+        std::chrono::steady_clock::time_point  StartedAt;          // 开始准备本批区块的时刻
+        std::vector<ChunkCoordinates>          Chunks;             // 按发送顺序排列的候选坐标，入队时只保留已准备的部分
+        std::vector<std::vector<std::uint8_t>> Frames;             // 已封装、尚未移入出站队列的区块帧
+        std::size_t                            PreparedBytes = 0;  // 本批已准备的区块帧总字节数，不含批次开始帧和结束帧
+        std::size_t                            Written       = 0;  // 已经完整写入 socket 的区块数
     };
 
     bool SendPlayInitialization();
@@ -81,11 +83,12 @@ class PlaySession {
      * @return 视区中心包和所有区块卸载包均成功入队时返回 true；任一发送失败时
      *         返回 false，调用方应结束当前连接。
      * @note 本函数不会向新区块登记方块更新订阅，也不会添加方块事件；这些操作
-     *       在后续 `QueueChunkBatchSlice` 获取区块快照时完成。
+     *       在后续 `PrepareChunkBatchSlice` 获取区块快照时完成。
      */
     bool UpdateChunkView(ChunkCoordinates a_Center);
 
-    bool QueueChunkBatchSlice();
+    bool PrepareChunkBatchSlice();
+    bool QueuePreparedBatch();
     bool FlushPlayOutput();
 
     /**

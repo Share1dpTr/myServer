@@ -650,10 +650,20 @@ class ProtocolIntegrationTests(unittest.TestCase):
                     restart(threshold)
                     with self._connect() as connection:
                         self._enter_play(connection, threshold=threshold)
-                        for expected_id in PLAY_INITIALIZATION_PACKET_IDS:
-                            self.assertEqual(read_packet(connection, threshold)[0], expected_id)
+                        init = [read_packet(connection, threshold) for _ in PLAY_INITIALIZATION_PACKET_IDS]
+                        self.assertEqual([packet[0] for packet in init], PLAY_INITIALIZATION_PACKET_IDS)
                         chunks = self._read_chunk_batch(connection, threshold=threshold)
                         self.assertEqual(struct.unpack_from(">ii", chunks[0], 1), (0, 0))
+                        if threshold == -1:
+                            # A full raw view exceeds the outbox. An early batch boundary must
+                            # leave its unsent suffix in the scheduler, without gaps or repeats.
+                            expected = visible_chunks((0, 0), play_view_distance(init[0]))
+                            self.assertLess(len(chunks), len(expected))
+                            while len(chunks) < len(expected):
+                                connection.sendall(frame(b"\x0a" + struct.pack(">f", 289.0), threshold))
+                                chunks.extend(self._read_chunk_batch(connection, threshold=threshold))
+                            self.assertEqual(len(chunks), len(expected))
+                            self.assertEqual({struct.unpack_from(">ii", chunk, 1) for chunk in chunks}, expected)
                         move = frame(b"\x1d" + struct.pack(">dddB", 16.0, 64.0, 0.5, 1), threshold)
                         connection.sendall(frame(b"\x00\x01", threshold) + move[:-1])
                         connection.sendall(move[-1:])

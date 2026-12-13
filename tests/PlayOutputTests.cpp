@@ -104,11 +104,11 @@ bool TestChunkAcknowledgmentStartsAfterWrite() {
     const Clock::time_point StartedAt{};
     Scheduler.SetPendingChunks({{0, 0}});
     if (Scheduler.DueBatch(StartedAt).size() != 1) { return false; }
-    Scheduler.BeginBatch(1, StartedAt);
+    Scheduler.BeginBatch(1, StartedAt, 20ms);
 
     // 模拟批次尚未写完时客户端移动，新的视野已经重建待发队列。
     Scheduler.SetPendingChunks({{1, 0}, {2, 0}});
-    Scheduler.Acknowledge(0.01f);
+    if (Scheduler.Acknowledge(0.01f, StartedAt + 100ms)) { return false; }
     if (Scheduler.AcknowledgmentDeadline() != Clock::time_point::max() ||
         !Scheduler.DueBatch(StartedAt + 5s).empty()) {
         return false;
@@ -119,7 +119,11 @@ bool TestChunkAcknowledgmentStartsAfterWrite() {
         !Scheduler.DueBatch(StartedAt + 5s).empty()) {
         return false;
     }
-    Scheduler.Acknowledge(2.0f);
+    const auto Feedback = Scheduler.Acknowledge(2.0f, StartedAt + 5040ms);
+    if (!Feedback || Feedback->ChunkCount != 1 || Feedback->Preparation != 20ms || Feedback->Write != 4980ms ||
+        Feedback->AckWait != 40ms || Feedback->AppliedChunksPerTick != 2.0 || Scheduler.Acknowledge(0.01f, StartedAt + 5050ms)) {
+        return false;
+    }
     return Scheduler.AcknowledgmentDeadline() == Clock::time_point::max() &&
            Scheduler.DueBatch(StartedAt + 5s).size() == 2;
 }

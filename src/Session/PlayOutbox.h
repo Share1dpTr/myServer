@@ -17,7 +17,7 @@ class PlayOutbox {
 
     explicit PlayOutbox(PacketFraming a_Framing = {}) : m_Framing(a_Framing) {}
 
-    [[nodiscard]] bool Enqueue(std::span<const std::uint8_t> a_Payload, std::function<void()> a_OnWritten = {});  // 将未压缩不含长度前缀的
+    [[nodiscard]] bool              Enqueue(std::span<const std::uint8_t> a_Payload, std::function<void()> a_OnWritten = {});
     [[nodiscard]] bool              EnqueueFrame(std::vector<std::uint8_t> a_Bytes, std::function<void()> a_OnWritten);
     [[nodiscard]] bool              Flush(int a_Socket);  // 向客户端发包，一次发送一帧
     [[nodiscard]] bool              Empty() const { return m_Frames.empty(); }

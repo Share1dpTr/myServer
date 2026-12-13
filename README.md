@@ -79,6 +79,36 @@ The server preserves the counts of ordinary block stacks (1–64), but not custo
 untracked items and the rest of the inventory are not saved.
 This server is offline-mode, so the UUID is not authenticated.
 
+## Diagnosing chunk streaming
+
+Run with `MYSERVER_CHUNK_STATS=1` to log each acknowledged chunk batch to
+standard error. This is off by default to avoid continuous logging while moving.
+
+```sh
+MYSERVER_CHUNK_STATS=1 ./build/myServer 25565
+```
+
+Each line identifies the player and batch size. The three durations measure
+different stages:
+
+- `prepare_ms`: from selecting the batch through snapshot lookup, encoding,
+  compression and queueing. This includes time between preparation slices.
+- `write_ms`: from queueing the batch until the socket accepts the complete
+  Batch Finished frame, including any wait for socket space.
+- `ack_ms`: from that write until the server processes the client's Chunk
+  Batch Received packet. This includes client processing, not just network RTT.
+
+`desired_chunks_per_tick` is the client's feedback; `applied_chunks_per_tick`
+is the rate the scheduler uses for subsequent batches after clamping. Neither
+is a measurement of the number of chunks actually rendered per tick.
+
+Connections use TCP_NODELAY. The server prepares up to eight chunks per
+event-loop iteration and queues Batch Start only once the batch is ready.
+Reaching 1 MiB of prepared chunk frames or moving the view center ends
+preparation early. Remaining chunks are scheduled against the current view.
+
+## Capturing a connection
+
 For a live connection test, first start the server, then start the capture helper
 before connecting a client:
 

@@ -16,8 +16,11 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <string_view>
+#include <syncstream>
 #include <utility>
 #include <vector>
 
@@ -45,6 +48,15 @@ constexpr auto        PlayerSyncInterval    = std::chrono::milliseconds(50);
 constexpr std::size_t MaxDeferredPackets    = 128;
 constexpr std::size_t MaxDeferredBytes      = 2 * 1024 * 1024;
 constexpr std::size_t ChunksPerLoop         = 8;
+constexpr std::size_t BatchByteTarget       = 1024 * 1024;  // 达到目标后结束本批，最多多准备一个区块，给 2 MiB 出站队列留出余量。
+
+bool LogChunkBatches() {
+    static const bool Enabled = [] {
+        const auto* Value = std::getenv("MYSERVER_CHUNK_STATS");
+        return Value && std::string_view(Value) == "1";
+    }();
+    return Enabled;
+}
 
 }  // namespace
 
@@ -130,15 +142,13 @@ bool PlaySession::QueueDuePlayPackets(Clock::time_point a_Now, KeepAliveState& a
         a_KeepAlive.NextSend = Clock::time_point::max();
     }
 
-    // 在 `m_ChunkBatch` 构造一批新的可发送区块队列首部
-    if (!m_ChangingView && !m_ChunkBatch && m_Outbox.Empty() && a_Now >= m_View.NextBatchTime()) {
+    // 满足条件时往 `m_ChunkBatch` 压入待发送区块的坐标
+    if (!m_ChangingView && m_ChunkBatch == std::nullopt && m_Outbox.Empty() && a_Now >= m_View.NextBatchTime()) {
         const auto Chunks = m_View.DueBatch(a_Now);
         if (Chunks.empty()) { return true; }
-        if (!m_ChunkOutbox.Enqueue(Protocol774::BuildChunkBatchStartPayload())) { return false; }
-
         m_ChunkBatch.emplace();
+        m_ChunkBatch->StartedAt = a_Now;
         m_ChunkBatch->Chunks.assign(Chunks.begin(), Chunks.end());
-        m_View.BeginBatch(Chunks, a_Now);
     }
     return true;
 }
@@ -183,6 +193,8 @@ bool PlaySession::SendPlayInitialization() {
 }
 
 bool PlaySession::UpdateChunkView(ChunkCoordinates a_Center) {
+    // 视区变化时只提交已经取过快照的前缀，剩余坐标由新视区重新调度。
+    if (m_ChunkBatch && !m_ChunkBatch->Frames.empty() && !QueuePreparedBatch()) { return false; }
     if (!m_Outbox.Enqueue(Protocol774::BuildViewPositionPayload(a_Center.X, a_Center.Z))) { return false; }
 
     const auto UnloadedChunks = m_View.MoveCenter(a_Center);
@@ -196,31 +208,50 @@ bool PlaySession::UpdateChunkView(ChunkCoordinates a_Center) {
     return true;
 }
 
-// 从当前区块批次 `m_ChunkBatch` 拿出一批发送出去
-bool PlaySession::QueueChunkBatchSlice() {
+// 从当前区块批次 `m_ChunkBatch` 拿出一批区块数据，如果准备完毕，则调用 `QueuePreparedBatch()` 将区块压入待发送队列
+bool PlaySession::PrepareChunkBatchSlice() {
     auto&      Batch = *m_ChunkBatch;
-    const auto End   = std::min(Batch.NextToQueue + ChunksPerLoop, Batch.Chunks.size());  // 每Tick最多准备ChunksPerLoop个区块
-    while (Batch.NextToQueue < End) {
-        const auto Coordinates = Batch.Chunks[Batch.NextToQueue];
-        const auto Chunk       = m_World.GetChunkSnapshot(Coordinates, m_View.HasSentChunk(Coordinates) ? m_BlockUpdates.get() : nullptr);
+    const auto End   = std::min(Batch.Frames.size() + ChunksPerLoop, Batch.Chunks.size());
+    while (Batch.Frames.size() < End) {
+        // TODO 有个可以优化的地方， 这里可不可以不取出ChunkData直接使用缓存？
 
-        if (!m_ChunkOutbox.EnqueueFrame(m_Packets.FrameChunk(Chunk), [this] { ++m_ChunkBatch->Written; })) { return false; }
-        ++Batch.NextToQueue;
+        const auto Chunk = m_World.GetChunkSnapshot(Batch.Chunks[Batch.Frames.size()], m_BlockUpdates.get());
+        auto       Frame = m_Packets.FrameChunk(Chunk);
+        if (Frame.empty()) { return false; }
+        Batch.PreparedBytes += Frame.size();
+        Batch.Frames.push_back(std::move(Frame));
+        if (Batch.PreparedBytes >= BatchByteTarget) { break; }
     }
-    if (Batch.NextToQueue < Batch.Chunks.size()) { return true; }  // 批次未填满
+    // 当前批次是否还需要继续准备数据，而不是立即发送。
+    if (Batch.Frames.size() < Batch.Chunks.size() && Batch.PreparedBytes < BatchByteTarget) { return true; }
+    return QueuePreparedBatch();
+}
 
-    return m_ChunkOutbox.Enqueue(Protocol774::BuildChunkBatchFinishedPayload(static_cast<std::uint32_t>(Batch.Chunks.size())), [this] {
-        m_View.FinishBatch(Clock::now());
-        m_ChunkBatch.reset();
-        m_PlayerReplication.InvalidateVisibility();
-    });
+bool PlaySession::QueuePreparedBatch() {
+    auto& Batch = *m_ChunkBatch;
+    Batch.Chunks.resize(Batch.Frames.size());
+    if (!m_ChunkOutbox.Enqueue(Protocol774::BuildChunkBatchStartPayload())) { return false; }
+    for (auto& Frame : Batch.Frames) {
+        if (!m_ChunkOutbox.EnqueueFrame(std::move(Frame), [this] { ++m_ChunkBatch->Written; })) { return false; }
+    }
+    Batch.Frames.clear();
+    const auto Count = static_cast<std::uint32_t>(Batch.Chunks.size());
+    if (!m_ChunkOutbox.Enqueue(Protocol774::BuildChunkBatchFinishedPayload(Count), [this] {
+            m_View.FinishBatch(Clock::now());
+            m_ChunkBatch.reset();
+            m_PlayerReplication.InvalidateVisibility();
+        })) {
+        return false;
+    }
+    m_View.BeginBatch(Batch.Chunks, Batch.StartedAt);
+    return true;
 }
 
 // 决定 Play 循环这一轮要往 socket 发送哪个队列：普通包，还是当前区块批次。
 bool PlaySession::FlushPlayOutput() {
     if (Clock::now() >= m_Outbox.Deadline()) { return false; }
-    if (m_ChunkBatch == std::nullopt) { return m_Outbox.Flush(m_Socket); }   // 没有待发送区块时更新普通包(玩家位置等)
-    if (m_ChunkOutbox.Empty() && !QueueChunkBatchSlice()) { return false; }  // 出站区块缓冲为空时尝试发送新区快
+    if (m_ChunkBatch == std::nullopt) { return m_Outbox.Flush(m_Socket); }     // 没有待发送区块时更新普通包(玩家位置等)
+    if (m_ChunkOutbox.Empty() && !PrepareChunkBatchSlice()) { return false; }  // 出站区块缓冲为空时准备新的待发送区块
     return m_ChunkOutbox.Flush(m_Socket);
 }
 
@@ -263,7 +294,14 @@ bool PlaySession::HandleChunkBatchReceived(std::span<const std::uint8_t> a_Paylo
         return false;
     }
 
-    m_View.AcknowledgeBatch(DesiredChunksPerTick);
+    const auto Feedback = m_View.AcknowledgeBatch(DesiredChunksPerTick);
+    if (Feedback && LogChunkBatches()) {
+        const auto Millis = [](Clock::duration Duration) { return std::chrono::duration<double, std::milli>(Duration).count(); };
+        std::osyncstream(std::clog) << "Chunk batch player=" << m_Username << " chunks=" << Feedback->ChunkCount
+                                    << " prepare_ms=" << Millis(Feedback->Preparation) << " write_ms=" << Millis(Feedback->Write)
+                                    << " ack_ms=" << Millis(Feedback->AckWait) << " desired_chunks_per_tick=" << DesiredChunksPerTick
+                                    << " applied_chunks_per_tick=" << Feedback->AppliedChunksPerTick << '\n';
+    }
     return true;
 }
 
@@ -330,6 +368,7 @@ bool PlaySession::HasSentBlockChunk(BlockPosition a_Position) const {
 }
 
 bool PlaySession::SendPendingBlockUpdates() {
+    if (m_ChunkBatch != std::nullopt && !m_ChunkBatch->Frames.empty()) { return true; }
     std::vector<BlockUpdateSubscription::Update> Updates;  // 待发送的区块位置和方块坐标
     if (!m_BlockUpdates->TakePending(Updates)) { return false; }
 

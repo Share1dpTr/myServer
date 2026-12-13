@@ -34,7 +34,7 @@ class ChunkView {
      * @param[in] a_DesiredChunksPerTick 客户端期望每游戏刻接收的区块数，可以是小数。
      * @pre 调用方已校验速率为有限正数。
      */
-    void AcknowledgeBatch(float a_DesiredChunksPerTick);
+    std::optional<ChunkBatchScheduler::BatchFeedback> AcknowledgeBatch(float a_DesiredChunksPerTick);
 
     [[nodiscard]] Clock::time_point AcknowledgmentDeadline() const;
 
@@ -55,7 +55,7 @@ class ChunkView {
     /**
      * @brief 将待发送区块移动到已发送区块
      * @param[in] a_Chunks 本批选中的区块，按发送顺序排列。
-     * @param[in] a_StartedAt 本批开始时的单调时钟时间，用于计算下一批最早可发送的时间。
+     * @param[in] a_StartedAt 开始准备本批的单调时钟时间，用于计算下一批最早可发送的时间。
      */
     void BeginBatch(std::span<const ChunkCoordinates> a_Chunks, Clock::time_point a_StartedAt);
 

@@ -12,6 +12,14 @@ class ChunkBatchScheduler {
    public:
     using Clock = std::chrono::steady_clock;
 
+    struct BatchFeedback {
+        std::size_t     ChunkCount;
+        Clock::duration Preparation;
+        Clock::duration Write;
+        Clock::duration AckWait;
+        double          AppliedChunksPerTick;
+    };
+
     /**
      * @brief 用当前视区中尚未发送的区块替换待发队列 `m_PendingChunks`
      * @param[in] a_Chunks 待发送的区块坐标，按发送优先级从高到低排列。
@@ -21,9 +29,11 @@ class ChunkBatchScheduler {
     /**
      * @brief 确认上一批并更新后续发送速率。没有待确认批次时忽略反馈。
      * @param[in] a_DesiredChunksPerTick 客户端期望每游戏刻接收的区块数，可以是小数。
+     * @param[in] a_ReceivedAt 收到反馈的时间。
+     * @return 本次确认的批次统计；提前或重复的反馈返回空值。
      * @pre 调用方已校验速率为有限正数。调度器会将其限制在允许的速率范围内。
      */
-    void Acknowledge(float a_DesiredChunksPerTick);
+    std::optional<BatchFeedback> Acknowledge(float a_DesiredChunksPerTick, Clock::time_point a_ReceivedAt = Clock::now());
 
     /**
      * @brief 查询当前批次的确认截止时间。
@@ -48,9 +58,10 @@ class ChunkBatchScheduler {
     /**
      * @brief 取走本批区块并保留小数预算；批次写完前不调度下一批。
      * @param[in] a_ChunkCount 本批实际发送的区块数，必须为正且不超过 DueBatch 给出的数量。
-     * @param[in] a_StartedAt 本批开始发送时的单调时钟时间，用于计算下一批的发送时间。
+     * @param[in] a_StartedAt 开始准备本批的时间，仍以此为基准调度下一批。
+     * @param[in] a_Preparation 从开始准备到整批入队的耗时。
      */
-    void BeginBatch(std::size_t a_ChunkCount, Clock::time_point a_StartedAt);
+    void BeginBatch(std::size_t a_ChunkCount, Clock::time_point a_StartedAt, Clock::duration a_Preparation = {});
 
     // 批次结束帧完整写入 socket 后才开始等待确认。
     void FinishBatch(Clock::time_point a_FinishedAt);
@@ -74,6 +85,8 @@ class ChunkBatchScheduler {
     Clock::time_point                m_LastBatchStartedAt   = Clock::time_point::min();  // 上一批开始发送的时间，最小值表示尚未发送过。
     double                           m_DesiredChunksPerTick = MaxChunksPerTick;          // 当前采用的发送速率，单位为区块数每Tick。
     double                           m_FractionalQuota      = 0.0;                       // 上一批预算的小数部分，留给下一批累积。
-    bool                             m_BatchInProgress      = false;                     //
-    std::optional<Clock::time_point> m_AcknowledgmentDeadline;                           // 有值时表示正在等待上一批的确认。
+    bool                             m_BatchInProgress      = false;                     // 当前区块批次是否已经进入出站队列，但尚未完整写入 Socket。
+    std::size_t                      m_ChunkCount           = 0;
+    Clock::duration                  m_Preparation{};  // 当前区块批次从开始准备到完成入队所花费的时间。
+    std::optional<Clock::time_point> m_FinishedAt;     // 结束帧完整写入后的时刻，收到确认后清空
 };

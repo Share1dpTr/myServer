@@ -47,8 +47,8 @@ std::vector<ChunkCoordinates> ChunkView::MoveCenter(ChunkCoordinates a_Center) {
     return UnloadedChunks;
 }
 
-void ChunkView::AcknowledgeBatch(float a_DesiredChunksPerTick) {
-    m_Batches.Acknowledge(a_DesiredChunksPerTick);
+std::optional<ChunkBatchScheduler::BatchFeedback> ChunkView::AcknowledgeBatch(float a_DesiredChunksPerTick) {
+    return m_Batches.Acknowledge(a_DesiredChunksPerTick);
 }
 
 ChunkView::Clock::time_point ChunkView::AcknowledgmentDeadline() const {
@@ -66,7 +66,7 @@ std::span<const ChunkCoordinates> ChunkView::DueBatch(Clock::time_point a_Now) c
 void ChunkView::BeginBatch(std::span<const ChunkCoordinates> a_Chunks, Clock::time_point a_StartedAt) {
     m_SentChunks.insert(m_SentChunks.end(), a_Chunks.begin(), a_Chunks.end());
     m_SentInView.insert(a_Chunks.begin(), a_Chunks.end());
-    m_Batches.BeginBatch(a_Chunks.size(), a_StartedAt);
+    m_Batches.BeginBatch(a_Chunks.size(), a_StartedAt, Clock::now() - a_StartedAt);
 }
 
 void ChunkView::FinishBatch(Clock::time_point a_FinishedAt) {

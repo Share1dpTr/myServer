@@ -11,8 +11,11 @@
 #include <limits>
 #include <memory>
 #include <thread>
+#include <type_traits>
 
 namespace {
+
+static_assert(std::is_same_v<World::ChunkSnapshot, std::shared_ptr<const ChunkData>>);
 
 bool TestDropPickup() {
     PlayerRegistry Registry;
@@ -57,6 +60,46 @@ void AdvanceTicks(World& a_World, int a_Count) {
     for (int I = 0; I < a_Count; ++I) { a_World.Tick(); }
 }
 
+bool TestSnapshotLifetime() {
+    constexpr ChunkCoordinates Coordinates{0, 0};
+    World::ChunkSnapshot Snapshot;
+    {
+        World WorldUnderTest;
+        Snapshot = WorldUnderTest.GetChunkSnapshot(Coordinates);
+        const auto Revision = Snapshot->m_Revision;
+        AdvanceTicks(WorldUnderTest, 600);
+        if (WorldUnderTest.LoadedChunkCount() != 0) { return false; }
+        const auto Reloaded = WorldUnderTest.GetChunkSnapshot(Coordinates);
+        if (Reloaded == Snapshot || Reloaded->m_Revision == Revision) { return false; }
+        if (!WorldUnderTest.SetBlock({0, 63, 0}, BlockType::Air)) { return false; }
+    }
+    // 世界已销毁，原快照仍可读；最后一个读者释放后旧版本应被销毁。
+    if (Snapshot->GetBlock(0, 63, 0) != BlockType::GrassBlock) { return false; }
+    const std::weak_ptr<const ChunkData> OldVersion = Snapshot;
+    Snapshot.reset();
+    return OldVersion.expired();
+}
+
+bool TestSnapshotDuringPlacement() {
+    World WorldUnderTest;
+    constexpr ChunkCoordinates West{-1, 0}, East{0, 0};
+    constexpr BlockPosition Support{-1, 64, 0}, Target{0, 64, 0};
+    if (!WorldUnderTest.SetBlock(Support, BlockType::Dirt)) { return false; }
+    const auto SupportSnapshot = WorldUnderTest.GetChunkSnapshot(West);
+    const auto Before = WorldUnderTest.GetChunkSnapshot(East);
+
+    // 模拟连接线程在锁外计算高度图，同时游戏线程跨区块放置方块。
+    bool Placed = false;
+    std::jthread Writer([&] { Placed = WorldUnderTest.TryPlaceBlock(Support, Target, BlockType::Dirt); });
+    const auto Heights = Before->GetSurfaceHeights();
+    Writer.join();
+
+    const auto After = WorldUnderTest.GetChunkSnapshot(East);
+    return Placed && WorldUnderTest.GetChunkSnapshot(West) == SupportSnapshot && After != Before &&
+           Before->GetBlock(0, 64, 0) == BlockType::Air && After->GetBlock(0, 64, 0) == BlockType::Dirt &&
+           Heights[0] == 64 - ChunkData::MinY && After->GetSurfaceHeights()[0] == Heights[0] + 1;
+}
+
 bool TestIdleChunkEviction() {
     World WorldUnderTest;
     constexpr ChunkCoordinates Shared{0, 0}, ReadOnly{1, 0};
@@ -96,8 +139,11 @@ bool TestSandUpdates() {
 
     BlockUpdateSubscription Digger(WorldUnderTest);
     BlockUpdateSubscription Observer(WorldUnderTest);
-    (void)WorldUnderTest.GetChunkSnapshot({-1, -2}, &Digger);
-    (void)WorldUnderTest.GetChunkSnapshot({-1, -2}, &Observer);
+    const auto Initial = WorldUnderTest.GetChunkSnapshot({-1, -2}, &Digger);
+    if (WorldUnderTest.GetChunkSnapshot({-1, -2}, &Observer) != Initial) {
+        std::cerr << "Two subscribers should share the same snapshot\n";
+        return false;
+    }
     if (!WorldUnderTest.SetBlock(Support, BlockType::Air, &Digger) || !WorldUnderTest.SetBlock(Support, BlockType::Dirt, &Digger) ||
         !WorldUnderTest.SetBlock(Support, BlockType::Air, &Digger)) { return false; }
 
@@ -107,7 +153,15 @@ bool TestSandUpdates() {
         std::cerr << "Sand moved before its fourth tick\n";
         return false;
     }
+    const auto BeforeFall = WorldUnderTest.GetChunkSnapshot({-1, -2});
     WorldUnderTest.Tick();
+    const auto AfterFall = WorldUnderTest.GetChunkSnapshot({-1, -2});
+    if (BeforeFall == Initial || BeforeFall == AfterFall || Initial->GetBlock(15, 66, 15) != BlockType::Dirt ||
+        BeforeFall->GetBlock(15, 66, 15) != BlockType::Air || BeforeFall->GetBlock(15, 67, 15) != BlockType::Sand ||
+        AfterFall->GetBlock(15, 66, 15) != BlockType::Sand || AfterFall->GetBlock(15, 67, 15) != BlockType::Air) {
+        std::cerr << "Sand movement must preserve both blocks in earlier snapshots\n";
+        return false;
+    }
     for (auto* Subscriber : {&Digger, &Observer}) {
         if (!Subscriber->TakePending(Updates) || Updates.size() != 2 || Updates[0].Position != Sand || Updates[1].Position != Support) {
             std::cerr << "One sand step must notify both subscribers of exactly two changed positions\n";
@@ -154,15 +208,19 @@ bool TestSandSaveAndRetry() {
             return false;
         }
         const auto BlockedTempPath = Directory.Path / "0_0.chunk.tmp";
+        const auto BeforeFailure = WorldUnderTest.GetChunkSnapshot({0, 0});
+        const auto Revision = BeforeFailure->m_Revision;
         std::filesystem::create_directory(BlockedTempPath);
         AdvanceTicks(WorldUnderTest, 4);
-        if (WorldUnderTest.GetBlock(0, 66, 0) != BlockType::Sand || WorldUnderTest.GetBlock(0, 65, 0) != BlockType::Air) {
+        if (WorldUnderTest.GetChunkSnapshot({0, 0}) != BeforeFailure || BeforeFailure->m_Revision != Revision ||
+            WorldUnderTest.GetBlock(0, 66, 0) != BlockType::Sand || WorldUnderTest.GetBlock(0, 65, 0) != BlockType::Air) {
             std::cerr << "Failed save partially moved sand\n";
             return false;
         }
         std::filesystem::remove(BlockedTempPath);
         AdvanceTicks(WorldUnderTest, 4);
-        if (WorldUnderTest.GetBlock(0, 66, 0) != BlockType::Air || WorldUnderTest.GetBlock(0, 65, 0) != BlockType::Sand) {
+        if (BeforeFailure->GetBlock(0, 66, 0) != BlockType::Sand || WorldUnderTest.GetBlock(0, 66, 0) != BlockType::Air ||
+            WorldUnderTest.GetBlock(0, 65, 0) != BlockType::Sand) {
             std::cerr << "Loaded sand did not resume falling after a failed save\n";
             return false;
         }
@@ -214,7 +272,7 @@ bool TestCoalescedUpdates() {
     Observer.ForgetChunks(std::array{West});
     if (!WorldUnderTest.SetBlock(Left, BlockType::Dirt, &Source)) { return false; }
     const auto Snapshot = WorldUnderTest.GetChunkSnapshot(West, &Observer);
-    if (Snapshot.GetBlock(15, 64, 2) != BlockType::Dirt || !WorldUnderTest.SetBlock(Left, BlockType::Air, &Source)) { return false; }
+    if (Snapshot->GetBlock(15, 64, 2) != BlockType::Dirt || !WorldUnderTest.SetBlock(Left, BlockType::Air, &Source)) { return false; }
     if (WakeCount != 2 || !Observer.TakePending(Updates) || Updates.size() != 2 ||
         Updates[0].Position != Right || Updates[1].Position != Left) {
         std::cerr << "Forgetting and resubscribing did not reset the pending position for that chunk\n";
@@ -269,6 +327,8 @@ bool TestDisconnectDuringWakeup() {
 }  // namespace
 
 int main() {
+    if (!TestSnapshotLifetime()) { std::cerr << "Snapshot lifetime failed\n"; return 1; }
+    if (!TestSnapshotDuringPlacement()) { std::cerr << "Concurrent placement changed a shared snapshot\n"; return 1; }
     if (!TestDropPickup()) { std::cerr << "Drop pickup failed\n"; return 1; }
     World WorldUnderTest;
 
@@ -276,17 +336,24 @@ int main() {
     constexpr ChunkCoordinates Coordinates{-1, -2};
 
     const auto Before = WorldUnderTest.GetChunkSnapshot(Coordinates);
-    if (!Before.m_Revision || Before.m_Revision != WorldUnderTest.GetChunkSnapshot(Coordinates).m_Revision ||
-        Before.m_Revision == WorldUnderTest.GetChunkSnapshot({0, 0}).m_Revision) {
-        std::cerr << "Unchanged chunks must retain distinct snapshot revisions\n";
+    const auto Revision = Before->m_Revision;
+    if (!Revision || Before != WorldUnderTest.GetChunkSnapshot(Coordinates) ||
+        Revision == WorldUnderTest.GetChunkSnapshot({0, 0})->m_Revision) {
+        std::cerr << "Unchanged chunks must share snapshots with distinct revisions per chunk\n";
         return 1;
     }
-    if ((Before.m_Coordinates != Coordinates) || (Before.GetBlock(15, 63, 15) != BlockType::GrassBlock) ||
+    if ((Before->m_Coordinates != Coordinates) || (Before->GetBlock(15, 63, 15) != BlockType::GrassBlock) ||
         (WorldUnderTest.GetBlock(-1, 62, -17) != BlockType::Dirt) || (WorldUnderTest.GetBlock(-1, 64, -17) != BlockType::Air)) {
         std::cerr << "Unexpected flat terrain at negative coordinates\n";
         return 1;
     }
 
+    if (!WorldUnderTest.SetBlock({-1, 63, -17}, BlockType::GrassBlock) ||
+        WorldUnderTest.TryPlaceBlock({-1, 62, -17}, {-1, 63, -17}, BlockType::Dirt) ||
+        WorldUnderTest.GetChunkSnapshot(Coordinates) != Before || Before->m_Revision != Revision) {
+        std::cerr << "No-op and rejected edits must not replace the snapshot\n";
+        return 1;
+    }
     if (!WorldUnderTest.SetBlock({-1, 63, -17}, BlockType::Air) || (WorldUnderTest.GetBlock(-1, 63, -17) != BlockType::Air) ||
         (WorldUnderTest.GetBlock(-2, 63, -17) != BlockType::GrassBlock) || (WorldUnderTest.GetBlock(-1, 63, -16) != BlockType::GrassBlock)) {
         std::cerr << "Block write did not stay at the requested position\n";
@@ -294,7 +361,8 @@ int main() {
     }
 
     const auto After = WorldUnderTest.GetChunkSnapshot(Coordinates);
-    if (After.m_Revision == Before.m_Revision || (After.GetBlock(15, 63, 15) != BlockType::Air) || (Before.GetBlock(15, 63, 15) != BlockType::GrassBlock)) {
+    if (After == Before || After->m_Revision == Revision || Before->m_Revision != Revision ||
+        After->GetBlock(15, 63, 15) != BlockType::Air || Before->GetBlock(15, 63, 15) != BlockType::GrassBlock) {
         std::cerr << "Chunk snapshots did not preserve their captured state\n";
         return 1;
     }

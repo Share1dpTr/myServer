@@ -208,15 +208,15 @@ bool PlaySession::UpdateChunkView(ChunkCoordinates a_Center) {
     return true;
 }
 
-// 从当前区块批次 `m_ChunkBatch` 拿出一批区块数据，如果准备完毕，则调用 `QueuePreparedBatch()` 将区块压入待发送队列
+// 从当前区块批次 `m_ChunkBatch` 拿出一批区块坐标，经过预处理后压入 `m_ChunkBatch.Frame`。
+// 如果准备完毕，则调用 `QueuePreparedBatch()` 将区块压入待发送队列
 bool PlaySession::PrepareChunkBatchSlice() {
     auto&      Batch = *m_ChunkBatch;
     const auto End   = std::min(Batch.Frames.size() + ChunksPerLoop, Batch.Chunks.size());
     while (Batch.Frames.size() < End) {
-        // TODO 有个可以优化的地方， 这里可不可以不取出ChunkData直接使用缓存？
-
-        const auto Chunk = m_World.GetChunkSnapshot(Batch.Chunks[Batch.Frames.size()], m_BlockUpdates.get());
-        auto       Frame = m_Packets.FrameChunk(Chunk);
+        // 共享只读快照，释放世界锁后再查帧缓存或序列化。
+        const auto Snapshot = m_World.GetChunkSnapshot(Batch.Chunks[Batch.Frames.size()], m_BlockUpdates.get());
+        auto       Frame    = m_Packets.FrameChunk(*Snapshot);
         if (Frame.empty()) { return false; }
         Batch.PreparedBytes += Frame.size();
         Batch.Frames.push_back(std::move(Frame));

@@ -19,27 +19,23 @@
 /** @brief 保存所有连接共享的内存区块，按需生成缺失的区块。 */
 class World {
    public:
+    using ChunkSnapshot = std::shared_ptr<const ChunkData>;
+
     World() = default;
     explicit World(const std::filesystem::path& a_SaveDirectory) : m_Storage(std::in_place, a_SaveDirectory) {}
 
-    // 由游戏线程调用，推进一次世界模拟。
-    void Tick();
-
-    // 本次运行已执行的世界刻数；不存盘，可从其他线程读取。
-    [[nodiscard]] std::uint64_t AgeInTicks() const noexcept;
-
-    // 仅统计当前驻留内存的区块，不包括存档中的区块。
-    [[nodiscard]] std::size_t LoadedChunkCount() const;
+    void                        Tick();                       // 由游戏线程调用，推进一次世界模拟。
+    [[nodiscard]] std::uint64_t AgeInTicks() const noexcept;  // 本次运行已执行的世界刻数
+    [[nodiscard]] std::size_t   LoadedChunkCount() const;     // 统计世界缓存中的区块，不包括被读者单独持有的旧快照
 
     /**
-     * @brief 获取区块快照数据，如果有订阅者则让订阅者 `a_Subscriber` 获取区块快照，同时登记订阅区块 `m_BlockUpdateSubscribers`
-     * 方便后续发布者更新通知订阅者
-     * @param [in] a_Coordinates 需要获取区块的位置
-     * @param [in] a_Subscriber 需要对这个区块订阅的订阅者，可为空，表示仅获取该区块数据
-     * @return `a_Coordinates` 对应区块数据的拷贝
+     * @brief 获取区块快照指针，如果有订阅者则登记订阅
+     * @param[in] a_Coordinates 要读取的区块坐标。
+     * @param[in] a_Subscriber 需要订阅这个区块的订阅者。为空表示仅获取快照。
+     * @return 区块快照指针
      * @note 互斥操作，使用 `std::mutex` 上锁
      */
-    [[nodiscard]] ChunkData GetChunkSnapshot(ChunkCoordinates a_Coordinates, BlockUpdateSubscription* a_Subscriber = nullptr);
+    [[nodiscard]] ChunkSnapshot GetChunkSnapshot(ChunkCoordinates a_Coordinates, BlockUpdateSubscription* a_Subscriber = nullptr);
 
     /**
      * @brief 读取指定世界方块坐标的方块，必要时生成所在区块。
@@ -66,11 +62,19 @@ class World {
    private:
     friend class BlockUpdateSubscription;
 
+    struct CachedChunk {
+        std::shared_ptr<ChunkData> Data;
+        std::uint64_t              LastUsedTick;
+        bool                       HasUnsavedEdits = false;  // 是否有保存到磁盘的操作
+        bool                       Published       = false;  // 当前这份区块数据是否已经作为只读快照提供给外部读取者。
+    };
+
     /**
      * @brief 从 `m_Chunks` 获取 `a_Coordinates` 对应的区块数据，如果不存在则新增一个区块
      * @return 对应区块数据 `ChunkData` 的引用
+     * @note 需要由调用方保证互斥操作
      */
-    ChunkData& GetOrGenerateChunk(ChunkCoordinates a_Coordinates);
+    CachedChunk& GetOrGenerateChunk(ChunkCoordinates a_Coordinates);
 
     /**
      * @brief 在 `m_Mutex` 保护下写入方块，并按需校验支撑方块和发布更新。
@@ -99,7 +103,7 @@ class World {
     using Wakeups = std::vector<std::shared_ptr<BlockUpdateSubscription::Wakeup>>;
 
     // 调用方持有 m_Mutex；先保存整批修改，再更新世界及订阅。调用方解锁后负责唤醒。
-    bool CommitBlockEdits(ChunkData&                            a_Chunk,
+    bool CommitBlockEdits(CachedChunk&                          a_Chunk,
                           std::span<const ChunkData::BlockEdit> a_Edits,
                           const BlockUpdateSubscription*        a_Source,
                           Wakeups&                              a_Wakeups);
@@ -117,12 +121,6 @@ class World {
     struct SandCheck {
         BlockPosition Position;
         std::uint64_t DueTick;
-    };
-
-    struct CachedChunk {
-        ChunkData     Data;
-        std::uint64_t LastUsedTick;
-        bool          HasUnsavedEdits = false;
     };
 
     std::atomic<std::uint64_t>                                              m_AgeInTicks{0};

@@ -40,15 +40,16 @@ void World::Tick() {
         for (const auto Position : Batch) {
             const auto X     = SplitBlockCoordinate(Position.X);
             const auto Z     = SplitBlockCoordinate(Position.Z);
-            auto&      Chunk = m_Chunks.at({X.Chunk, Z.Chunk}).Data;
+            auto&      Chunk = m_Chunks.at({X.Chunk, Z.Chunk});
             const auto Below = Position.Y - 1;
-            if (Chunk.GetBlock(X.Local, Position.Y, Z.Local) != BlockType::Sand || Chunk.GetBlock(X.Local, Below, Z.Local) != BlockType::Air) {
+            if (Chunk.Data->GetBlock(X.Local, Position.Y, Z.Local) != BlockType::Sand ||
+                Chunk.Data->GetBlock(X.Local, Below, Z.Local) != BlockType::Air) {
                 continue;
             }
 
             const std::array Edits{ChunkData::BlockEdit{X.Local, Position.Y, Z.Local, BlockType::Air},
                                    ChunkData::BlockEdit{X.Local, Below, Z.Local, BlockType::Sand}};
-            if (!CommitBlockEdits(Chunk, Edits, nullptr, PendingWakeups)) { QueueSandCheck(Chunk.m_Coordinates, X.Local, Position.Y, Z.Local); }
+            if (!CommitBlockEdits(Chunk, Edits, nullptr, PendingWakeups)) { QueueSandCheck({X.Chunk, Z.Chunk}, X.Local, Position.Y, Z.Local); }
         }
         if (Tick % ChunkEvictionInterval == 0) { EvictIdleChunks(Tick); }
     }
@@ -79,33 +80,35 @@ void World::EvictIdleChunks(std::uint64_t a_Tick) {
     });
 }
 
-ChunkData& World::GetOrGenerateChunk(ChunkCoordinates a_Coordinates) {
+World::CachedChunk& World::GetOrGenerateChunk(ChunkCoordinates a_Coordinates) {
     const auto Existing = m_Chunks.find(a_Coordinates);
     if (Existing != m_Chunks.end()) {
         Existing->second.LastUsedTick = AgeInTicks();
-        return Existing->second.Data;
+        return Existing->second;
     }
 
-    auto Chunk = FlatWorld::GenerateChunk(a_Coordinates);
+    auto Chunk = std::make_shared<ChunkData>(a_Coordinates);
+    FlatWorld::FillTerrain(*Chunk);
     if (m_Storage != std::nullopt) {
-        m_Storage->Apply(Chunk, [&](const ChunkData::BlockEdit& Edit) {
+        m_Storage->Apply(*Chunk, [&](const ChunkData::BlockEdit& Edit) {
             // 存档里尚未落稳的沙子，在区块加载后继续下落。
             if (Edit.Block == BlockType::Sand) { QueueSandCheck(a_Coordinates, Edit.LocalX, Edit.Y, Edit.LocalZ); }
         });
     }
     // 更新区块后修改版本号，旧缓存失效
-    Chunk.m_Revision = m_NextChunkRevision++;
-    return m_Chunks.emplace(a_Coordinates, CachedChunk{std::move(Chunk), AgeInTicks()}).first->second.Data;
+    Chunk->m_Revision = m_NextChunkRevision++;
+    return m_Chunks.emplace(a_Coordinates, CachedChunk{std::move(Chunk), AgeInTicks()}).first->second;
 }
 
-ChunkData World::GetChunkSnapshot(ChunkCoordinates a_Coordinates, BlockUpdateSubscription* a_Subscriber) {
+World::ChunkSnapshot World::GetChunkSnapshot(ChunkCoordinates a_Coordinates, BlockUpdateSubscription* a_Subscriber) {
     const std::lock_guard Lock(m_Mutex);
-    const auto&           Chunk = GetOrGenerateChunk(a_Coordinates);
+    auto&                 Chunk = GetOrGenerateChunk(a_Coordinates);
     if (a_Subscriber != nullptr) {
         assert(&a_Subscriber->m_World == this);
         if (a_Subscriber->m_Chunks.insert(a_Coordinates).second) { m_BlockUpdateSubscribers[a_Coordinates].insert(a_Subscriber); }
     }
-    return Chunk;
+    Chunk.Published = true;
+    return Chunk.Data;
 }
 
 std::optional<BlockType> World::GetBlock(std::int32_t a_X, std::int32_t a_Y, std::int32_t a_Z) {
@@ -115,7 +118,7 @@ std::optional<BlockType> World::GetBlock(std::int32_t a_X, std::int32_t a_Y, std
     const auto Z = SplitBlockCoordinate(a_Z);
 
     const std::lock_guard Lock(m_Mutex);
-    return GetOrGenerateChunk({X.Chunk, Z.Chunk}).GetBlock(X.Local, a_Y, Z.Local);
+    return GetOrGenerateChunk({X.Chunk, Z.Chunk}).Data->GetBlock(X.Local, a_Y, Z.Local);
 }
 
 bool World::SetBlock(BlockPosition a_Target, BlockType a_Block, const BlockUpdateSubscription* a_Source) {
@@ -138,7 +141,7 @@ bool World::SetBlockImpl(BlockPosition                  a_Position,
     const ChunkCoordinates Coordinates{X.Chunk, Z.Chunk};
     std::unique_lock       Lock(m_Mutex);
     auto&                  Chunk   = GetOrGenerateChunk(Coordinates);
-    const auto             Current = Chunk.GetBlock(X.Local, a_Position.Y, Z.Local);
+    const auto             Current = Chunk.Data->GetBlock(X.Local, a_Position.Y, Z.Local);
 
     if (a_Support != std::nullopt) {
         if ((Current != BlockType::Air) || !ChunkData::IsValidY(a_Support->Y)) { return false; }
@@ -147,7 +150,7 @@ bool World::SetBlockImpl(BlockPosition                  a_Position,
         const auto  SupportZ = SplitBlockCoordinate(a_Support->Z);
         const auto& Support  = GetOrGenerateChunk({SupportX.Chunk, SupportZ.Chunk});
 
-        if (Support.GetBlock(SupportX.Local, a_Support->Y, SupportZ.Local) == BlockType::Air) { return false; }
+        if (Support.Data->GetBlock(SupportX.Local, a_Support->Y, SupportZ.Local) == BlockType::Air) { return false; }
     }
     if (Current == a_Block) { return true; }
 
@@ -159,12 +162,18 @@ bool World::SetBlockImpl(BlockPosition                  a_Position,
     return true;
 }
 
-bool World::CommitBlockEdits(ChunkData&                            a_Chunk,
+bool World::CommitBlockEdits(CachedChunk&                          a_Chunk,
                              std::span<const ChunkData::BlockEdit> a_Edits,
                              const BlockUpdateSubscription*        a_Source,
                              Wakeups&                              a_Wakeups) {
-    const auto Coordinates = a_Chunk.m_Coordinates;
-    if (m_Storage) {
+    // Chunk 粒度的 COW 写时复制
+    // 网络线程调用 GetChunkSnapshot() 在获取区块时将 Published 置为true。为避免数据竞争需要复制一份区块
+    // Copy 是一个指向复制副本的新指针
+
+    const auto Coordinates = a_Chunk.Data->m_Coordinates;
+    auto       Copy        = a_Chunk.Published ? std::make_shared<ChunkData>(*a_Chunk.Data) : nullptr;
+
+    if (m_Storage != std::nullopt) {
         try {
             m_Storage->SaveBlocks(Coordinates, a_Edits);
         } catch (const std::system_error& Error) {
@@ -172,11 +181,16 @@ bool World::CommitBlockEdits(ChunkData&                            a_Chunk,
             return false;
         }
     } else {
-        m_Chunks.at(Coordinates).HasUnsavedEdits = true;  // 修改过的区块就不能删除了
+        a_Chunk.HasUnsavedEdits = true;  // 修改过的区块就不能删除了
     }
-    // 更新区块方块
-    for (const auto& Edit : a_Edits) { a_Chunk.SetBlock(Edit.LocalX, Edit.Y, Edit.LocalZ, Edit.Block); }
-    a_Chunk.m_Revision = m_NextChunkRevision++;
+    if (Copy != nullptr) {
+        // 这里让指针指向新的副本，旧的指针在网络线程调用执行完就自动销毁了
+        a_Chunk.Data      = std::move(Copy);
+        a_Chunk.Published = false;
+    }
+    auto& Data = *a_Chunk.Data;
+    for (const auto& Edit : a_Edits) { Data.SetBlock(Edit.LocalX, Edit.Y, Edit.LocalZ, Edit.Block); }
+    Data.m_Revision = m_NextChunkRevision++;
 
     const auto Subscribers = m_BlockUpdateSubscribers.find(Coordinates);
     for (const auto& Edit : a_Edits) {
@@ -184,7 +198,7 @@ bool World::CommitBlockEdits(ChunkData&                            a_Chunk,
 
         // 处理沙子的逻辑是，某一格变成沙子就处理沙子，某一格变成空气就检查上方是不是沙子
         if (Edit.Block == BlockType::Sand) { QueueSandCheck(Coordinates, Edit.LocalX, Edit.Y, Edit.LocalZ); }
-        if (Edit.Block == BlockType::Air && ChunkData::IsValidY(Above) && a_Chunk.GetBlock(Edit.LocalX, Above, Edit.LocalZ) == BlockType::Sand) {
+        if (Edit.Block == BlockType::Air && ChunkData::IsValidY(Above) && Data.GetBlock(Edit.LocalX, Above, Edit.LocalZ) == BlockType::Sand) {
             QueueSandCheck(Coordinates, Edit.LocalX, Above, Edit.LocalZ);
         }
 

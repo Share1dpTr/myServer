@@ -176,6 +176,11 @@ snapshot into the build directory.
   the connection’s chunk view and batch scheduler. Both stages use
   `src/Protocol/` for packet framing, encoding, and decoding.
 - `src/World/ChunkData.h` defines chunk coordinates and in-memory block data.
+- `src/World/World.cpp` publishes read-only, shared chunk snapshots and registers
+  update subscriptions under the same world lock. Readers can serialize a snapshot
+  after unlocking, even if the world later evicts the chunk. The first edit after
+  publication copies the whole chunk, even if all readers have already released
+  it. Subsequent edits update the new version in place until it is published.
 - `src/World/FlatWorld.cpp` generates the spawn platform and surrounding chunks.
 - `src/World/BlockUpdateSubscription.cpp` tracks each connection's chunk subscriptions
   and pending block updates.

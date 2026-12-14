@@ -175,12 +175,17 @@ snapshot into the build directory.
   streaming, block interactions, and player visibility. The same directory holds
   the connection’s chunk view and batch scheduler. Both stages use
   `src/Protocol/` for packet framing, encoding, and decoding.
-- `src/World/ChunkData.h` defines chunk coordinates and in-memory block data.
+- `src/World/ChunkData.h` stores 24 sections per chunk. A uniform section stores
+  one block type (not necessarily air). A mixed section holds 4,096 blocks and
+  per-type counts used by the packet encoder. A section automatically returns
+  to uniform storage when all its blocks match. Writes also maintain the
+  surface height for each column.
 - `src/World/World.cpp` publishes read-only, shared chunk snapshots and registers
   update subscriptions under the same world lock. Readers can serialize a snapshot
   after unlocking, even if the world later evicts the chunk. The first edit after
-  publication copies the whole chunk, even if all readers have already released
-  it. Subsequent edits update the new version in place until it is published.
+  publication copies the chunk metadata, heightmap and section handles. Only
+  affected shared sections are copied. New arrays are allocated before saving
+  the edits, and installed only if the save succeeds.
 - `src/World/FlatWorld.cpp` generates the spawn platform and surrounding chunks.
 - `src/World/BlockUpdateSubscription.cpp` tracks each connection's chunk subscriptions
   and pending block updates.

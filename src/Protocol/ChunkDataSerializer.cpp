@@ -8,7 +8,6 @@
 #include <array>
 #include <bit>
 #include <cstddef>
-#include <span>
 
 namespace {
 
@@ -53,33 +52,26 @@ void AppendPackedValues(std::vector<std::uint8_t>& a_Output, std::size_t a_Count
 /**
  * @brief 追加一个区块段的非空气方块数、方块状态调色板及其索引数据。
  * @param[in,out] a_Output 接收区块段方块数据的缓冲区。
- * @param[in] a_Blocks 区块段的 4096 个方块ID，按 X、Z、Y 的顺序排列，X 变化最快。
+ * @param[in] a_Section 区块段。统一段直接编码，混合段复用写入时维护的方块计数。
  */
-void AppendBlockStates(std::vector<std::uint8_t>& a_Output, std::span<const BlockType, ChunkData::BlocksPerSection> a_Blocks) {
-    std::array<std::uint16_t, Blocks.size()> BlockCounts{};
-
-    for (const auto Block : a_Blocks) { ++BlockCounts[static_cast<std::size_t>(Block)]; }
-    const auto AirCount = BlockCounts[static_cast<std::size_t>(BlockType::Air)];
-
-    AppendUInt16(a_Output, static_cast<std::uint16_t>(a_Blocks.size() - AirCount));
+void AppendBlockStates(std::vector<std::uint8_t>& a_Output, const ChunkData::Section& a_Section) {
+    AppendUInt16(a_Output, a_Section.NonAirCount());
+    if (a_Section.IsUniform()) {
+        AppendByte(a_Output, 0);
+        AppendVarInt(a_Output, Protocol774::IdsFor(a_Section[0]).StateId);
+        return;
+    }
 
     // PaletteIndices 将方块类型映射到本段的调色板下标，Palette 存放协议注册表 ID。
     std::array<std::uint8_t, Blocks.size()>  PaletteIndices{};
     std::array<std::uint32_t, Blocks.size()> Palette{};
-    std::size_t                                     PaletteSize = 0;
+    std::size_t                              PaletteSize = 0;
 
     // 剔除不存在方块ID
-    for (std::size_t Type = 0; Type < BlockCounts.size(); ++Type) {
-        if (BlockCounts[Type] == 0) { continue; }
+    for (std::size_t Type = 0; Type < Blocks.size(); ++Type) {
+        if (a_Section.Count(Blocks[Type].Type) == 0) { continue; }
         PaletteIndices[Type]   = static_cast<std::uint8_t>(PaletteSize);
         Palette[PaletteSize++] = Blocks[Type].StateId;
-    }
-
-    if (PaletteSize == 1) {
-        // 单值调色板的位宽为 0，唯一的方块状态 ID 适用于整个区块段。
-        AppendByte(a_Output, 0);
-        AppendVarInt(a_Output, Palette.front());
-        return;
     }
 
     // 间接调色板先写位宽、条目数和注册表 ID，再逐方块打包调色板下标。
@@ -87,8 +79,9 @@ void AppendBlockStates(std::vector<std::uint8_t>& a_Output, std::span<const Bloc
     AppendByte(a_Output, static_cast<std::uint8_t>(BlockPaletteBits));
     AppendVarInt(a_Output, PaletteSize);
     for (std::size_t Index = 0; Index < PaletteSize; ++Index) { AppendVarInt(a_Output, Palette[Index]); }
-    AppendPackedValues(a_Output, a_Blocks.size(), BlockPaletteBits,
-                       [&](std::size_t a_Index) { return PaletteIndices[static_cast<std::size_t>(a_Blocks[a_Index])]; });
+    const auto Dense = a_Section.DenseBlocks();
+    AppendPackedValues(a_Output, Dense.size(), BlockPaletteBits,
+                       [&](std::size_t a_Index) { return PaletteIndices[static_cast<std::size_t>(Dense[a_Index])]; });
 }
 
 /**

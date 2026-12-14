@@ -172,6 +172,12 @@ bool World::CommitBlockEdits(CachedChunk&                          a_Chunk,
 
     const auto Coordinates = a_Chunk.Data->m_Coordinates;
     auto       Copy        = a_Chunk.Published ? std::make_shared<ChunkData>(*a_Chunk.Data) : nullptr;
+    auto&      Data        = Copy == nullptr ? *a_Chunk.Data : *Copy;
+
+    auto Prepared = Data.PrepareEdits(a_Edits);
+
+    //? 为什么要拆成 PrepareEdits() 和 ApplyEdits() ?
+    //* 中间隔了一个写磁盘的操作，需要考虑写磁盘失败的情况和 PrepareEdits() 创建副本失败的情况
 
     if (m_Storage != std::nullopt) {
         try {
@@ -183,14 +189,14 @@ bool World::CommitBlockEdits(CachedChunk&                          a_Chunk,
     } else {
         a_Chunk.HasUnsavedEdits = true;  // 修改过的区块就不能删除了
     }
+
+    Data.ApplyEdits(a_Edits, std::move(Prepared));
+    Data.m_Revision = m_NextChunkRevision++;
     if (Copy != nullptr) {
         // 这里让指针指向新的副本，旧的指针在网络线程调用执行完就自动销毁了
         a_Chunk.Data      = std::move(Copy);
         a_Chunk.Published = false;
     }
-    auto& Data = *a_Chunk.Data;
-    for (const auto& Edit : a_Edits) { Data.SetBlock(Edit.LocalX, Edit.Y, Edit.LocalZ, Edit.Block); }
-    Data.m_Revision = m_NextChunkRevision++;
 
     const auto Subscribers = m_BlockUpdateSubscribers.find(Coordinates);
     for (const auto& Edit : a_Edits) {

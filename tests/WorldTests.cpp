@@ -100,6 +100,45 @@ bool TestSnapshotDuringPlacement() {
            Heights[0] == 64 - ChunkData::MinY && After->GetSurfaceHeights()[0] == Heights[0] + 1;
 }
 
+bool TestSectionCopyOnWrite() {
+    World WorldUnderTest;
+    constexpr ChunkCoordinates Origin{0, 0};
+    const auto Flat = WorldUnderTest.GetChunkSnapshot(Origin);
+    for (std::size_t I = 0; I < ChunkData::SectionCount; ++I) {
+        const auto& Section = Flat->GetSection(I);
+        if (Section.DenseBlocks().size() != (I == 7 ? ChunkData::BlocksPerSection : 0)) { return false; }
+    }
+    if (!WorldUnderTest.SetBlock({0, 64, 0}, BlockType::Dirt)) { return false; }
+    const auto Before = WorldUnderTest.GetChunkSnapshot(Origin);
+    const auto Terrain = Before->GetSection(7).DenseBlocks().data();
+    const auto Upper = Before->GetSection(8).DenseBlocks().data();
+    if (!Terrain || !Upper || Terrain != Flat->GetSection(7).DenseBlocks().data()) { return false; }
+
+    // 修改第 8 段时，第 7 段仍共享。之后不发布快照再修改第 7 段也必须保护旧版本。
+    if (!WorldUnderTest.SetBlock({1, 64, 0}, BlockType::Stone)) { return false; }
+    const auto After = WorldUnderTest.GetChunkSnapshot(Origin);
+    if (After->GetSection(7).DenseBlocks().data() != Terrain || After->GetSection(8).DenseBlocks().data() == Upper ||
+        Before->GetSection(8).NonAirCount() != 1 || After->GetSection(8).NonAirCount() != 2 ||
+        Before->GetSurfaceHeights()[1] != 128 || After->GetSurfaceHeights()[1] != 129) { return false; }
+    if (!WorldUnderTest.SetBlock({0, 64, 0}, BlockType::Air) || !WorldUnderTest.SetBlock({1, 64, 0}, BlockType::Air) ||
+        !WorldUnderTest.SetBlock({0, 63, 0}, BlockType::Air)) { return false; }
+    const auto Final = WorldUnderTest.GetChunkSnapshot(Origin);
+    return Final->GetSection(8).IsUniform() && Final->GetSection(7).DenseBlocks().data() != Terrain &&
+           Final->GetSurfaceHeights()[0] == 127 && After->GetBlock(0, 63, 0) == BlockType::GrassBlock &&
+           After->GetBlock(0, 64, 0) == BlockType::Dirt && Flat->GetSection(8).IsUniform();
+}
+
+bool TestSandAcrossSections() {
+    World WorldUnderTest;
+    if (!WorldUnderTest.SetBlock({1, 80, 2}, BlockType::Sand)) { return false; }
+    const auto Before = WorldUnderTest.GetChunkSnapshot({0, 0});
+    AdvanceTicks(WorldUnderTest, 4);
+    const auto After = WorldUnderTest.GetChunkSnapshot({0, 0});
+    return Before->GetBlock(1, 80, 2) == BlockType::Sand && Before->GetSection(8).IsUniform() &&
+           After->GetSection(9).IsUniform() && After->GetBlock(1, 79, 2) == BlockType::Sand &&
+           After->GetSurfaceHeights()[33] == 80 - ChunkData::MinY && Before->GetSurfaceHeights()[33] == 81 - ChunkData::MinY;
+}
+
 bool TestIdleChunkEviction() {
     World WorldUnderTest;
     constexpr ChunkCoordinates Shared{0, 0}, ReadOnly{1, 0};
@@ -327,6 +366,8 @@ bool TestDisconnectDuringWakeup() {
 }  // namespace
 
 int main() {
+    if (!TestSectionCopyOnWrite()) { std::cerr << "Section COW failed\n"; return 1; }
+    if (!TestSandAcrossSections()) { std::cerr << "Cross-section sand movement failed\n"; return 1; }
     if (!TestSnapshotLifetime()) { std::cerr << "Snapshot lifetime failed\n"; return 1; }
     if (!TestSnapshotDuringPlacement()) { std::cerr << "Concurrent placement changed a shared snapshot\n"; return 1; }
     if (!TestDropPickup()) { std::cerr << "Drop pickup failed\n"; return 1; }

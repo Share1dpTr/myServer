@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 
 enum class Biome : std::uint8_t {
@@ -22,6 +23,36 @@ struct ChunkData {
 
     using Heightmap = std::array<std::uint16_t, ColumnCount>;
 
+    /**
+     * @brief 统一段只保存一个方块类型；混合段才分配 4096 个方块及类型计数。
+     * 复制区块时共享混合段，首次写入只分离受影响的段。
+     */
+    class Section {
+       public:
+        Section() = default;
+        Section(const Section& a_Other);
+        Section& operator=(const Section& a_Other);
+
+        [[nodiscard]] bool          IsUniform() const { return !m_Dense; }
+        [[nodiscard]] BlockType     operator[](std::size_t a_Index) const;
+        [[nodiscard]] std::uint16_t Count(BlockType a_Block) const;
+        [[nodiscard]] std::uint16_t NonAirCount() const { return static_cast<std::uint16_t>(BlocksPerSection - Count(BlockType::Air)); }
+
+        // 不展开统一段。返回的视图只在原区块存活且未修改时有效。
+        [[nodiscard]] std::span<const BlockType> DenseBlocks() const;
+
+       private:
+        friend struct ChunkData;
+        struct Dense;
+        std::shared_ptr<Dense> m_Dense;                     // 密集存储模式，非nullptr表示有数据
+        BlockType              m_Uniform = BlockType::Air;  // 统一段里唯一的方块类型
+
+        std::shared_ptr<Dense> PrepareWrite() const;
+        void                   EnsureWritable();
+        void                   SetPrepared(std::size_t a_Index, BlockType a_Block);
+        void                   Compact(BlockType a_Block);
+    };
+
     struct BlockEdit {
         std::int32_t LocalX;
         std::int32_t Y;  // 世界坐标
@@ -37,9 +68,7 @@ struct ChunkData {
     std::uint8_t     m_SkyLightLevel = 15;  // Uniform sky light level in [0, 15].
 
     /** @brief 判断世界 Y 坐标是否位于区块的高度范围内。 */
-    static constexpr bool IsValidY(std::int32_t a_Y) {
-        return (a_Y >= MinY) && (a_Y < MinY + static_cast<std::int32_t>(Height));
-    }
+    static constexpr bool IsValidY(std::int32_t a_Y) { return (a_Y >= MinY) && (a_Y < MinY + static_cast<std::int32_t>(Height)); }
 
     /**
      * @brief 读取区块内的方块，X 和 Z 为区块内坐标，Y 为世界坐标。
@@ -63,18 +92,25 @@ struct ChunkData {
      * @brief 获取指定区块段的只读方块视图，无需复制方块数据。
      * @param[in] a_Index 区块段索引，从最低段（起始 Y 为 MinY）向上从 0 开始编号。
      * @pre a_Index 必须小于 SectionCount。
-     * @return 包含 BlocksPerSection 个方块的视图，使用期间当前 ChunkData 对象必须存活。
+     * @return 区块段只读引用，统一段也可以用下标访问，无需展开数组。
      */
-    std::span<const BlockType, BlocksPerSection> GetSection(std::size_t a_Index) const {
-        return std::span<const BlockType, BlocksPerSection>(m_Blocks.data() + a_Index * BlocksPerSection, BlocksPerSection);
-    }
+    const Section& GetSection(std::size_t a_Index) const { return m_Sections[a_Index]; }
 
-    // Each value measures the height above MinY, with zero for an empty column.
-    Heightmap GetSurfaceHeights() const;
+    // 每列最高非空气方块上方一格相对于 MinY 的高度，空列为 0。
+    const Heightmap& GetSurfaceHeights() const { return m_Heights; }
 
    private:
+    friend class World;
+
+    // 只为需要展开或分离的段预留数组，存盘成功后才将其装入当前区块。
+    using PreparedSections = std::array<std::shared_ptr<Section::Dense>, SectionCount>;
+
+    [[nodiscard]] PreparedSections PrepareEdits(std::span<const BlockEdit> a_Edits) const;
+    void                           ApplyEdits(std::span<const BlockEdit> a_Edits, PreparedSections&& a_Prepared);
+
     static std::size_t BlockIndex(std::int32_t a_LocalX, std::int32_t a_Y, std::int32_t a_LocalZ);
 
-    // X 变化最快，其次是 Z，最后是从 MinY 开始的 Y。
-    std::array<BlockType, Height * ColumnCount> m_Blocks{};
+    void                              WritePreparedBlock(std::size_t a_Index, BlockType a_Block);
+    std::array<Section, SectionCount> m_Sections;
+    Heightmap                         m_Heights{};
 };

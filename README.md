@@ -79,6 +79,68 @@ The server preserves the counts of ordinary block stacks (1–64), but not custo
 untracked items and the rest of the inventory are not saved.
 This server is offline-mode, so the UUID is not authenticated.
 
+## Server metrics
+
+Set `MYSERVER_METRICS=1` to print one `[ServerMetrics]` line to standard error
+at the first completed tick after each 10-second window. Disabled by default.
+
+```sh
+MYSERVER_METRICS=1 ./build/myServer 25565
+```
+
+- `tps` is completed `ticks` divided by actual elapsed `window_s`, not the
+  reciprocal of the time spent simulating.
+- `avg_mspt`, `p99_mspt` (nearest rank) and `max_mspt` measure the wall time of
+  World::Tick in milliseconds, including world lock wait, simulation and
+  wakeups, but excluding commands handled between ticks and idle time.
+- `max_start_delay_ms` measures how late a tick started relative to its
+  scheduled time. `skipped_ticks` counts 50 ms deadlines skipped by the loop.
+  A slow command can increase both without increasing MSPT.
+- `completed_jobs` and `rejected_jobs` are window totals. `queued_jobs` is the
+  current backlog; `queue_peak` includes jobs carried over from the last window.
+- `loaded_chunks`, `dirty_chunks`, `pending_simulations` (including delayed
+  checks) and `online_players` are sampled at report time. Synchronous saves
+  keep dirty chunks at zero; memory-only worlds retain unsaved edits.
+
+## World stress benchmark
+
+Run the standalone `WorldBenchmark` executable from a writable directory.
+It links to WorldCore and needs neither a client nor a configuration snapshot.
+Each scenario uses a fresh world. File-backed runs create unique temporary
+directories under the working directory, verify the results after reopening
+the files and remove the directories on exit. No existing save is opened.
+
+```sh
+# From the repository root; stdout is CSV, build configuration goes to stderr.
+./build/WorldBenchmark > build/baseline.csv
+# Smaller run, or change just one workload size:
+./build/WorldBenchmark --writes 1000 --sand 100 --chunks 100
+./build/WorldBenchmark --sand 10000 > build/large-sand.csv
+```
+
+| Scenario | Default size | Timed operation |
+| --- | ---: | --- |
+| write_memory / write_cow / write_disk | 10,000 | One SetBlock at a new position in the same preloaded chunk. Only the COW case holds a fresh snapshot during every write. |
+| sand_memory / sand_disk | 1,000 | One World::Tick until all queued checks finish. Each sand block falls eight blocks in its own column. |
+| chunk_load | 1,000 | First snapshot of a new flat chunk, including generation. |
+| chunk_eviction | 1,000 | One batch: tick 600 reclaiming all idle chunks. |
+
+`size` is the workload, not necessarily the sample count. `total_ms` sums
+timed operations only (no setup, snapshot acquisition for COW, verification
+or reload). Latencies are in microseconds, with nearest-rank P99. For a
+single eviction batch use total time, not the percentile. `ops_per_s` is
+unpaced throughput, **not live TPS**. `over_50ms` counts individual
+operations over 50 ms; only sand rows measure whole world ticks.
+`save_ms` is the portion spent in successful synchronous SaveBlocks calls,
+including serialization and file replacement, not an fsync or device latency.
+
+Compare repeated runs using the same build configuration and filesystem.
+Increasing `--writes` can be costly: the current backend rewrites the growing
+edit list on each commit. The CTest smoke workload checks correctness only,
+not timings. Invalid sizes, failed writes, stalled simulations and incorrect
+final states return a nonzero exit status. See the [synchronous storage baseline](benchmarks/BASELINE.md)
+for measured results and repeatable comparison commands.
+
 ## Diagnosing chunk streaming
 
 Run with `MYSERVER_CHUNK_STATS=1` to log each acknowledged chunk batch to

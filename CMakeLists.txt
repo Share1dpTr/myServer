@@ -18,11 +18,17 @@ add_library(WorldCore STATIC
 target_compile_features(WorldCore PUBLIC cxx_std_20)
 target_link_libraries(WorldCore PUBLIC Threads::Threads)
 
+add_executable(WorldBenchmark benchmarks/WorldBenchmark.cpp)
+target_include_directories(WorldBenchmark PRIVATE src)
+target_link_libraries(WorldBenchmark PRIVATE WorldCore)
+target_compile_definitions(WorldBenchmark PRIVATE BENCHMARK_CONFIG="$<CONFIG>")
+
 add_executable(myServer
 	src/main.cpp
 	src/Session/ConfigurationData.cpp
 	src/Game/BlockInteraction.cpp
 	src/Game/GameLoop.cpp
+	src/Game/ServerMetrics.cpp
 	src/Game/PlayerStateStorage.cpp
 	src/Game/PlayerRegistry.cpp
 	src/Session/Connection.cpp
@@ -53,11 +59,14 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+	add_test(NAME WorldBenchmarkSmoke COMMAND WorldBenchmark --writes 65 --sand 257 --chunks 16)
+	set_tests_properties(WorldBenchmarkSmoke PROPERTIES TIMEOUT 60)
 	find_package(Python3 COMPONENTS Interpreter REQUIRED)
 	add_executable(WorldTests
 		tests/WorldTests.cpp
 		src/Game/BlockInteraction.cpp
 		src/Game/GameLoop.cpp
+		src/Game/ServerMetrics.cpp
 		src/Game/PlayerStateStorage.cpp
 		src/Game/PlayerRegistry.cpp
 	)

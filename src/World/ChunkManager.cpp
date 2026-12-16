@@ -80,8 +80,10 @@ bool ChunkManager::Commit(ChunkCoordinates a_Chunk, std::span<const ChunkData::B
             std::cerr << "Could not save chunk (" << a_Chunk.X << ", " << a_Chunk.Z << "): " << Error.what() << '\n';
             return false;
         }
-    } else {
+    } else if (!Entry.HasUnsavedEdits) {
+        // 无存储后端时，未保存的区块不会被回收。
         Entry.HasUnsavedEdits = true;
+        ++m_DirtyCount;
     }
     Data.ApplyEdits(a_Edits, std::move(Prepared));
     Data.m_Revision = m_NextRevision++;

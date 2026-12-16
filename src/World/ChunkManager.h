@@ -16,6 +16,7 @@ class ChunkManager {
     ChunkManager(Generator a_Generator, std::unique_ptr<IChunkStorage> a_Storage, OnLoaded a_OnLoaded);
 
     [[nodiscard]] std::size_t      Size() const { return m_Chunks.size(); }
+    [[nodiscard]] std::size_t      DirtyCount() const { return m_DirtyCount; }
     [[nodiscard]] Snapshot         GetSnapshot(ChunkCoordinates a_Chunk, std::uint64_t a_Tick);
     [[nodiscard]] const ChunkData& GetOrLoad(ChunkCoordinates a_Chunk, std::uint64_t a_Tick);
     [[nodiscard]] const ChunkData& Loaded(ChunkCoordinates a_Chunk) const;
@@ -36,5 +37,6 @@ class ChunkManager {
     std::unique_ptr<IChunkStorage>                                          m_Storage;    // 区块保存器
     OnLoaded                                                                m_OnLoaded;   // 区块加载完需要执行的回调函数，比如注册沙子和流体坐标
     std::uint64_t                                                           m_NextRevision = 1;
+    std::size_t                                                             m_DirtyCount   = 0;
     std::unordered_map<ChunkCoordinates, CachedChunk, ChunkCoordinatesHash> m_Chunks;
 };

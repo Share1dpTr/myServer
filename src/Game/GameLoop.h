@@ -3,6 +3,7 @@
 #include "../World/BlockPosition.h"
 #include "PlayerRegistry.h"
 #include "PlayerStateStorage.h"
+#include "ServerMetrics.h"
 
 #include <array>
 #include <condition_variable>
@@ -94,14 +95,18 @@ class GameLoop {
 
     bool   Enqueue(std::function<void()> a_Job, bool a_Cleanup = false);
     void   Run(std::stop_token a_Stop);
+    void   LogMetrics(const ServerMetrics::Report& a_Report);
     Result Execute(std::int32_t a_EntityId, const Command& a_Command);
 
     std::shared_ptr<World>                   m_World;    // 共享的世界对象
     std::shared_ptr<PlayerRegistry>          m_Players;  // 共享的玩家注册表
     std::optional<PlayerStateStorage>        m_PlayerStorage;
-    std::unordered_map<std::int32_t, Player> m_State;  // 本线程维护的玩家状态表
+    std::unordered_map<std::int32_t, Player> m_State;           // 本线程维护的玩家状态表
+    const bool                               m_MetricsEnabled;  // true表示开启性能监控
     std::mutex                               m_Mutex;
     std::deque<std::function<void()>>        m_Jobs;
+    std::size_t                              m_QueuePeak    = 0;  // 与 m_Jobs 共用锁
+    std::size_t                              m_RejectedJobs = 0;
     std::condition_variable_any              m_JobAvailable;
     std::jthread                             m_Thread;
 };

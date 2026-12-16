@@ -17,6 +17,7 @@ class SimulatorManager {
     void               OnBlockChanged(const ChunkData& a_Chunk, const ChunkData::BlockEdit& a_Edit, std::uint64_t a_Tick);
     void               Tick(ISimulationContext& a_Context, std::uint64_t a_Tick);
     [[nodiscard]] bool HasPendingTasks(ChunkCoordinates a_Chunk) const;
+    [[nodiscard]] std::size_t PendingTaskCount() const;
 
    private:
     std::vector<std::unique_ptr<IBlockSimulator>> m_Simulators;  // 存放所有已注册的方块物理模拟器，如沙子，水等

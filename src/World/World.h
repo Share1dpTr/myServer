@@ -16,6 +16,13 @@ class World {
    public:
     using ChunkSnapshot = ChunkManager::Snapshot;
 
+    struct Stats {
+        std::size_t LoadedChunks;
+        std::size_t DirtyChunks;
+        std::size_t PendingSimulations;
+    };
+    [[nodiscard]] Stats GetStats() const;
+
     World();
     explicit World(const std::filesystem::path& a_SaveDirectory);
     // 注入地形、存储和模拟策略。具体实现不得回调需要重新获取世界锁的公开接口。

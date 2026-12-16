@@ -1,4 +1,5 @@
 #include "Game/GameLoop.h"
+#include "Game/ServerMetrics.h"
 #include "World/BlockUpdateSubscription.h"
 #include "World/World.h"
 
@@ -34,6 +35,30 @@ bool TestDropPickup() {
     if (!Registry.CollectNearby({}, Second, 41)) { return false; }
     if (Second.Items[8].Count != 64 || Second.Items[0] != HotbarItem{BlockType::Dirt, false, 30}) { return false; }
     return !Registry.CollectNearby({}, First, 42) && Registry.SnapshotIfChanged(std::nullopt, 0)->Drops.empty();
+}
+
+bool TestServerMetrics() {
+    using namespace std::chrono_literals;
+    const ServerMetrics::Clock::time_point Start{};
+    ServerMetrics Metrics(Start);
+    Metrics.RecordJob();
+    Metrics.RecordJob();
+
+    // 每次错过一个调度点。99 次耗时 60 ms，最后一次 80 ms，P99 不应等于最大值。
+    for (int I = 0; I < 99; ++I) {
+        const auto Scheduled = Start + 50ms + I * 100ms;
+        if (Metrics.RecordTick(Scheduled, Scheduled, Scheduled + 60ms, 1)) { return false; }
+    }
+    const auto First = Metrics.RecordTick(Start + 9950ms, Start + 9970ms, Start + 10050ms, 2);
+    if (!First || First->Ticks != 100 || First->Seconds != 10.05 || First->Tps != 100 / 10.05 ||
+        First->AverageMspt != 60.2 || First->P99Mspt != 60 || First->MaxMspt != 80 ||
+        First->MaxStartDelayMs != 20 || First->SkippedTicks != 101 || First->CompletedJobs != 2) { return false; }
+
+    // 第二个窗口只有一次长时间迟到的 Tick，不能沿用前一窗口的样本或计数。
+    const auto Next = Metrics.RecordTick(Start + 10100ms, Start + 20049ms, Start + 20050ms, 199);
+    return Next && Next->Seconds == 10 && Next->Ticks == 1 && Next->Tps == 0.1 && Next->AverageMspt == 1 &&
+           Next->P99Mspt == 1 && Next->MaxMspt == 1 && Next->MaxStartDelayMs == 9949 &&
+           Next->SkippedTicks == 199 && Next->CompletedJobs == 0;
 }
 
 bool TestWorldTicksWithoutPlayerCommands() {
@@ -82,6 +107,7 @@ bool TestInjectedWorldComponents() {
         }
         void Tick(ISimulationContext&, std::uint64_t Tick) override { Pinned = Tick <= 600; }
         bool HasPendingTasks(ChunkCoordinates Chunk) const override { return Pinned && Chunk == ChunkCoordinates{0, 0}; }
+        std::size_t PendingTaskCount() const override { return Pinned ? 1 : 0; }
     };
     SimulatorManager Simulators;
     auto TestSimulator = std::make_unique<Probe>();
@@ -96,6 +122,7 @@ bool TestInjectedWorldComponents() {
         State.Loads != 1 || State.Changes != 0 || !Observer.TakePending(Updates) || !Updates.empty()) { return false; }
     if (!Test.SetBlock({0, 64, 0}, BlockType::Air) || State.Changes != 1 || !Observer.TakePending(Updates) ||
         Updates.size() != 1 || Before->GetBlock(0, 64, 0) != BlockType::Dirt) { return false; }
+    if (Test.GetStats().DirtyChunks != 0) { return false; }
     Observer.ForgetChunks(std::array{Origin});
     (void)Test.GetChunkSnapshot({1, 0});
     AdvanceTicks(Test, 600);
@@ -115,13 +142,14 @@ bool TestGeneratedSandBudget() {
         for (int I = 0; I < 33; ++I) { Count += Test.GetBlock(I % 16, 64, I / 16) == BlockType::Sand; }
         return Count;
     };
-    if (CountFallen() != 0) { return false; }
+    if (CountFallen() != 0 || Test.GetStats().PendingSimulations != 33) { return false; }
     AdvanceTicks(Test, 3);
     if (CountFallen() != 0) { return false; }
     Test.Tick();
     if (CountFallen() != 32) { return false; }
     Test.Tick();
-    return CountFallen() == 33;
+    const auto Stats = Test.GetStats();
+    return CountFallen() == 33 && Stats.LoadedChunks == 1 && Stats.DirtyChunks == 1 && Stats.PendingSimulations == 33;
 }
 
 bool TestSnapshotLifetime() {
@@ -430,6 +458,7 @@ bool TestDisconnectDuringWakeup() {
 }  // namespace
 
 int main() {
+    if (!TestServerMetrics()) { std::cerr << "Server metrics window failed\n"; return 1; }
     if (!TestInjectedWorldComponents()) { std::cerr << "World component integration failed\n"; return 1; }
     if (!TestGeneratedSandBudget()) { std::cerr << "Generated sand or tick budget failed\n"; return 1; }
     if (!TestSectionCopyOnWrite()) { std::cerr << "Section COW failed\n"; return 1; }

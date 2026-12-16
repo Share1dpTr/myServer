@@ -2,6 +2,7 @@
 
 #include "../ChunkData.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 
@@ -25,4 +26,5 @@ class IBlockSimulator {
     virtual void               OnBlockChanged(const ChunkData& a_Chunk, const ChunkData::BlockEdit& a_Edit, std::uint64_t a_Tick) = 0;
     virtual void               Tick(ISimulationContext& a_Context, std::uint64_t a_Tick)                                          = 0;
     [[nodiscard]] virtual bool HasPendingTasks(ChunkCoordinates a_Chunk) const                                                    = 0;
+    [[nodiscard]] virtual std::size_t PendingTaskCount() const = 0;
 };

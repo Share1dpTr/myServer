@@ -13,6 +13,7 @@ class SandSimulator final : public IBlockSimulator {
     void               OnBlockChanged(const ChunkData& a_Chunk, const ChunkData::BlockEdit& a_Edit, std::uint64_t a_Tick) override;
     void               Tick(ISimulationContext& a_Context, std::uint64_t a_Tick) override;
     [[nodiscard]] bool HasPendingTasks(ChunkCoordinates a_Chunk) const override;
+    [[nodiscard]] std::size_t PendingTaskCount() const override { return m_Checks.size(); }
 
    private:
     struct Check {

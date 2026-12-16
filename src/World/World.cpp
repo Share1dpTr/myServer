@@ -57,6 +57,11 @@ std::size_t World::LoadedChunkCount() const {
     return m_Chunks.Size();
 }
 
+World::Stats World::GetStats() const {
+    const std::lock_guard Lock(m_Mutex);
+    return {m_Chunks.Size(), m_Chunks.DirtyCount(), m_Simulators.PendingTaskCount()};
+}
+
 World::ChunkSnapshot World::GetChunkSnapshot(ChunkCoordinates a_Coordinates, BlockUpdateSubscription* a_Subscriber) {
     const std::lock_guard Lock(m_Mutex);
     auto                  Snapshot = m_Chunks.GetSnapshot(a_Coordinates, AgeInTicks());

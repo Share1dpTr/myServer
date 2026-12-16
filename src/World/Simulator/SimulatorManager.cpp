@@ -37,3 +37,9 @@ bool SimulatorManager::HasPendingTasks(ChunkCoordinates a_Chunk) const {
     }
     return false;
 }
+
+std::size_t SimulatorManager::PendingTaskCount() const {
+    std::size_t Count = 0;
+    for (const auto& Simulator : m_Simulators) { Count += Simulator->PendingTaskCount(); }
+    return Count;
+}

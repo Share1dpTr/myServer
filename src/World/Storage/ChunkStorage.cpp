@@ -16,10 +16,10 @@
 
 namespace {
 
-constexpr std::string_view Format = "myServer-chunk-edits-v1";
-constexpr auto Width = ChunkData::SectionSize;
-constexpr auto Columns = ChunkData::ColumnCount;
-constexpr auto Capacity = Columns * ChunkData::Height;
+constexpr std::string_view Format   = "myServer-chunk-edits-v1";
+constexpr auto             Width    = ChunkData::SectionSize;
+constexpr auto             Columns  = ChunkData::ColumnCount;
+constexpr auto             Capacity = Columns * ChunkData::Height;
 
 std::string FileName(ChunkCoordinates a_Chunk) {
     return std::to_string(a_Chunk.X) + "_" + std::to_string(a_Chunk.Z) + ".chunk";
@@ -32,9 +32,7 @@ ChunkStorage::ChunkStorage(std::filesystem::path a_Directory) : m_Directory(std:
     m_LockFd = open((m_Directory / ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (m_LockFd < 0) { throw std::system_error(errno, std::generic_category(), "open world lock"); }
     try {
-        if (flock(m_LockFd, LOCK_EX | LOCK_NB) < 0) {
-            throw std::system_error(errno, std::generic_category(), "lock world directory");
-        }
+        if (flock(m_LockFd, LOCK_EX | LOCK_NB) < 0) { throw std::system_error(errno, std::generic_category(), "lock world directory"); }
         for (const auto& File : std::filesystem::directory_iterator(m_Directory)) {
             if (File.path().extension() != ".chunk") { continue; }
             auto [Coordinates, Changes] = ReadChunkEdits(File.path());
@@ -51,57 +49,55 @@ ChunkStorage::~ChunkStorage() {
 }
 
 std::pair<ChunkCoordinates, ChunkStorage::Edits> ChunkStorage::ReadChunkEdits(const std::filesystem::path& a_Path) {
-    std::ifstream Input(a_Path);
-    const auto Invalid = [&] { return std::runtime_error("Invalid chunk save: " + a_Path.string()); };
+    std::ifstream    Input(a_Path);
+    const auto       Invalid = [&] { return std::runtime_error("Invalid chunk save: " + a_Path.string()); };
     ChunkCoordinates Coordinates{};
-    std::string Version;
-    std::size_t Count = 0;
-    if (!(Input >> Version >> Coordinates.X >> Coordinates.Z >> Count) || Version != Format ||
-        Count > Capacity || a_Path.filename() != FileName(Coordinates)) { throw Invalid(); }
+    std::string      Version;
+    std::size_t      Count = 0;
+    if (!(Input >> Version >> Coordinates.X >> Coordinates.Z >> Count) || Version != Format || Count > Capacity ||
+        a_Path.filename() != FileName(Coordinates)) {
+        throw Invalid();
+    }
     Edits Changes;
     for (std::size_t i = 0; i < Count; ++i) {
         std::size_t Index = 0;
         std::string Name;
         if (!(Input >> Index >> Name) || Index >= Capacity) { throw Invalid(); }
         const auto Block = std::ranges::find(BlockNames, Name);
-        if (Block == BlockNames.end() || !Changes.emplace(Index, static_cast<BlockType>(Block - BlockNames.begin())).second) {
-            throw Invalid();
-        }
+        if (Block == BlockNames.end() || !Changes.emplace(Index, static_cast<BlockType>(Block - BlockNames.begin())).second) { throw Invalid(); }
     }
     Input >> std::ws;
     if (!Input.eof() || Input.bad()) { throw Invalid(); }
     return {Coordinates, std::move(Changes)};
 }
 
-void ChunkStorage::Apply(ChunkData& a_Chunk, const std::function<void(const ChunkData::BlockEdit&)>& a_OnEdit) const {
+// 恢复之前保存的区块数据 （这一版实现的是保存对区块的修改，不直接保存区块）
+void ChunkStorage::Apply(ChunkData& a_Chunk) const {
     const auto Entry = m_Chunks.find(a_Chunk.m_Coordinates);
     if (Entry == m_Chunks.end()) { return; }
     for (const auto& [Index, Block] : Entry->second) {
         const ChunkData::BlockEdit Edit{static_cast<std::int32_t>(Index % Width), ChunkData::MinY + static_cast<std::int32_t>(Index / Columns),
                                         static_cast<std::int32_t>(Index / Width % Width), Block};
         a_Chunk.SetBlock(Edit.LocalX, Edit.Y, Edit.LocalZ, Edit.Block);
-        a_OnEdit(Edit);
     }
 }
 
 void ChunkStorage::SaveBlocks(ChunkCoordinates a_Chunk, std::span<const ChunkData::BlockEdit> a_Edits) {
     auto& Changes = m_Chunks[a_Chunk];
-    auto Updated = Changes;
+    auto  Updated = Changes;
     for (const auto& Edit : a_Edits) {
         const auto Index = static_cast<std::size_t>(Edit.Y - ChunkData::MinY) * Columns + Edit.LocalZ * Width + Edit.LocalX;
-        Updated[Index] = Edit.Block;
+        Updated[Index]   = Edit.Block;
     }
 
     const auto Path = m_Directory / FileName(a_Chunk);
-    auto Temp = Path;
+    auto       Temp = Path;
     Temp += ".tmp";
     std::ofstream Output;
     Output.exceptions(std::ios::failbit | std::ios::badbit);
     Output.open(Temp, std::ios::trunc);
     Output << Format << ' ' << a_Chunk.X << ' ' << a_Chunk.Z << ' ' << Updated.size() << '\n';
-    for (const auto& [Position, Block] : Updated) {
-        Output << Position << ' ' << BlockNames[static_cast<std::size_t>(Block)] << '\n';
-    }
+    for (const auto& [Position, Block] : Updated) { Output << Position << ' ' << BlockNames[static_cast<std::size_t>(Block)] << '\n'; }
     Output.close();
     std::filesystem::rename(Temp, Path);
     Changes.swap(Updated);

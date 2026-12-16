@@ -10,8 +10,10 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <system_error>
 #include <thread>
 #include <type_traits>
+#include <utility>
 
 namespace {
 
@@ -58,6 +60,68 @@ struct TestWakeup final : BlockUpdateSubscription::Wakeup {
 
 void AdvanceTicks(World& a_World, int a_Count) {
     for (int I = 0; I < a_Count; ++I) { a_World.Tick(); }
+}
+
+bool TestInjectedWorldComponents() {
+    struct Storage final : IChunkStorage {
+        bool FailNextSave = true;
+        void Apply(ChunkData& Chunk) const override { Chunk.SetBlock(0, 64, 0, BlockType::Dirt); }
+        void SaveBlocks(ChunkCoordinates, std::span<const ChunkData::BlockEdit>) override {
+            if (std::exchange(FailNextSave, false)) { throw std::system_error(std::make_error_code(std::errc::io_error)); }
+        }
+    };
+    struct Probe final : IBlockSimulator {
+        int Loads = 0, Changes = 0;
+        bool Pinned = true;
+        void OnChunkLoaded(const ChunkData& Chunk, std::uint64_t) override {
+            // 模拟器必须看到地形和存档合并后的最终数据。
+            if (Chunk.GetBlock(0, 64, 0) == BlockType::Dirt && Chunk.GetBlock(1, 64, 0) == BlockType::Stone) { ++Loads; }
+        }
+        void OnBlockChanged(const ChunkData& Chunk, const ChunkData::BlockEdit& Edit, std::uint64_t) override {
+            if (Chunk.GetBlock(Edit.LocalX, Edit.Y, Edit.LocalZ) == Edit.Block) { ++Changes; }
+        }
+        void Tick(ISimulationContext&, std::uint64_t Tick) override { Pinned = Tick <= 600; }
+        bool HasPendingTasks(ChunkCoordinates Chunk) const override { return Pinned && Chunk == ChunkCoordinates{0, 0}; }
+    };
+    SimulatorManager Simulators;
+    auto TestSimulator = std::make_unique<Probe>();
+    const auto& State = *TestSimulator;
+    Simulators.Register(std::move(TestSimulator));
+    World Test([](ChunkData& Chunk) { Chunk.FillLayer(64, BlockType::Stone); }, std::make_unique<Storage>(), std::move(Simulators));
+    constexpr ChunkCoordinates Origin{0, 0};
+    BlockUpdateSubscription Observer(Test);
+    const auto Before = Test.GetChunkSnapshot(Origin, &Observer);
+    std::vector<BlockUpdateSubscription::Update> Updates;
+    if (Test.SetBlock({0, 64, 0}, BlockType::Air) || Test.GetChunkSnapshot(Origin) != Before ||
+        State.Loads != 1 || State.Changes != 0 || !Observer.TakePending(Updates) || !Updates.empty()) { return false; }
+    if (!Test.SetBlock({0, 64, 0}, BlockType::Air) || State.Changes != 1 || !Observer.TakePending(Updates) ||
+        Updates.size() != 1 || Before->GetBlock(0, 64, 0) != BlockType::Dirt) { return false; }
+    Observer.ForgetChunks(std::array{Origin});
+    (void)Test.GetChunkSnapshot({1, 0});
+    AdvanceTicks(Test, 600);
+    if (Test.LoadedChunkCount() != 1 || Test.GetBlock(0, 64, 0) != BlockType::Air || State.Loads != 2) { return false; }
+    // 上面的读取刷新了空闲时间；任务结束后不应永久阻止回收。
+    AdvanceTicks(Test, 600);
+    return Test.LoadedChunkCount() == 0;
+}
+
+bool TestGeneratedSandBudget() {
+    // 模拟器既要处理存档里的沙子，也要处理地形生成器直接放置的沙子。
+    World Test([](ChunkData& Chunk) {
+        for (int I = 0; I < 33; ++I) { Chunk.SetBlock(I % 16, 65, I / 16, BlockType::Sand); }
+    }, nullptr, SimulatorManager::Defaults());
+    const auto CountFallen = [&] {
+        int Count = 0;
+        for (int I = 0; I < 33; ++I) { Count += Test.GetBlock(I % 16, 64, I / 16) == BlockType::Sand; }
+        return Count;
+    };
+    if (CountFallen() != 0) { return false; }
+    AdvanceTicks(Test, 3);
+    if (CountFallen() != 0) { return false; }
+    Test.Tick();
+    if (CountFallen() != 32) { return false; }
+    Test.Tick();
+    return CountFallen() == 33;
 }
 
 bool TestSnapshotLifetime() {
@@ -366,6 +430,8 @@ bool TestDisconnectDuringWakeup() {
 }  // namespace
 
 int main() {
+    if (!TestInjectedWorldComponents()) { std::cerr << "World component integration failed\n"; return 1; }
+    if (!TestGeneratedSandBudget()) { std::cerr << "Generated sand or tick budget failed\n"; return 1; }
     if (!TestSectionCopyOnWrite()) { std::cerr << "Section COW failed\n"; return 1; }
     if (!TestSandAcrossSections()) { std::cerr << "Cross-section sand movement failed\n"; return 1; }
     if (!TestSnapshotLifetime()) { std::cerr << "Snapshot lifetime failed\n"; return 1; }

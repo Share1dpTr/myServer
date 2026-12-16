@@ -10,6 +10,7 @@
 #include <vector>
 
 class World;
+class BlockUpdateDispatcher;
 
 /** @brief
  * 每个玩家连接的方块更新收件箱。它记录这个连接订阅了哪些区块，以及这些区块里哪些方块变了、需要发给客户端。它自己不修改方块，也不直接发网络包。
@@ -34,6 +35,7 @@ class BlockUpdateSubscription {
         virtual void Notify() noexcept = 0;
     };
 
+    // 世界及其分发器的生命周期必须长于订阅者。
     explicit BlockUpdateSubscription(World& a_World, std::shared_ptr<Wakeup> a_Wakeup = {});
     ~BlockUpdateSubscription();
 
@@ -41,8 +43,7 @@ class BlockUpdateSubscription {
     BlockUpdateSubscription& operator=(const BlockUpdateSubscription&) = delete;
 
     /**
-     * @brief 从订阅者的哈希表 `m_Chunks` 中删除区块，在发布者 `m_World` 的区块登记哈希表 `.m_BlockUpdateSubscribers` 中删除自己。最后在 `m_Pending`
-     * 中 删除所有包含在 `a_Chunks` 区块内的待更新方块事件
+     * @brief 取消指定区块的订阅，并丢弃这些区块尚未发送的更新。
      * @param a_Chunks 需要删除的区块位置
      */
     void ForgetChunks(std::span<const ChunkCoordinates> a_Chunks);
@@ -60,16 +61,26 @@ class BlockUpdateSubscription {
     [[nodiscard]] bool TakePending(std::vector<Update>& a_Updates);
 
    private:
-    friend class World;
+    friend class BlockUpdateDispatcher;
 
-    // 持有世界锁时登记位置。返回的唤醒对象由调用方在解锁后通知。
-    [[nodiscard]] std::shared_ptr<Wakeup> Enqueue(Update a_Update);
+    // 分发器仅登记收件箱，在订阅析构时先注销再销毁收件箱。
+    struct Inbox {
+        std::shared_ptr<Wakeup>                                    Signal;
+        std::atomic<bool>                                          HasPending{false};  // 记录是否有待发送的方块事件，保证在有数据时只唤醒一次
+        std::unordered_set<ChunkCoordinates, ChunkCoordinatesHash> Chunks;             // 此连接已经订阅的区块
 
-    World&                                                     m_World;
-    std::shared_ptr<Wakeup>                                    m_Wakeup;
-    std::atomic<bool>                                          m_HasPending{false};  // 记录是否有待发送的方块事件，保证在有数据时只唤醒一次
-    std::unordered_set<ChunkCoordinates, ChunkCoordinatesHash> m_Chunks;             // 此连接已经订阅的区块
-    std::vector<Update>                                        m_Pending;            // 待更新方块事件的缓冲 (通常包含方块操作的事件)
-    std::unordered_set<BlockPosition, BlockPositionHash>       m_PendingPositions;   // 记录待更新方块事件的位置
-    bool                                                       m_Overflowed = false;
+        // 以下操作在分发器持锁时调用，返回的唤醒对象由世界在解锁后通知。
+
+        [[nodiscard]] std::shared_ptr<Wakeup> Enqueue(Update a_Update);
+        void                                  RemoveUnsubscribed();
+        bool                                  Drain(std::vector<Update>& a_Updates);
+
+       private:
+        std::vector<Update>                                  m_Pending;           // 待更新方块事件的缓冲 (通常包含方块操作的事件)
+        std::unordered_set<BlockPosition, BlockPositionHash> m_PendingPositions;  // 待更新方块事件位置表
+        bool                                                 m_Overflowed = false;
+    };
+
+    BlockUpdateDispatcher& m_Dispatcher;
+    Inbox                  m_Inbox;
 };

@@ -100,7 +100,7 @@ struct ChunkData {
     const Heightmap& GetSurfaceHeights() const { return m_Heights; }
 
    private:
-    friend class World;
+    friend class ChunkManager;
 
     // 只为需要展开或分离的段预留数组，存盘成功后才将其装入当前区块。
     using PreparedSections = std::array<std::shared_ptr<Section::Dense>, SectionCount>;

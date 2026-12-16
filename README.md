@@ -180,16 +180,25 @@ snapshot into the build directory.
   per-type counts used by the packet encoder. A section automatically returns
   to uniform storage when all its blocks match. Writes also maintain the
   surface height for each column.
-- `src/World/World.cpp` publishes read-only, shared chunk snapshots and registers
-  update subscriptions under the same world lock. Readers can serialize a snapshot
-  after unlocking, even if the world later evicts the chunk. The first edit after
-  publication copies the chunk metadata, heightmap and section handles. Only
-  affected shared sections are copied. New arrays are allocated before saving
-  the edits, and installed only if the save succeeds.
-- `src/World/FlatWorld.cpp` generates the spawn platform and surrounding chunks.
-- `src/World/BlockUpdateSubscription.cpp` tracks each connection's chunk subscriptions
-  and pending block updates.
-- `src/World/Storage/ChunkStorage.cpp` reads and writes saved chunk edits.
+- `src/World/World.cpp` coordinates the `WorldCore` library. Snapshot publication
+  and subscription registration share one lock. A committed edit schedules
+  simulation work and queues updates under that lock, then wakes connections
+  after unlocking. The server and tests use the same library.
+- `src/World/ChunkManager.cpp` owns loaded chunks, revisions, copy-on-write
+  snapshots and idle eviction. It prepares changed sections before saving,
+  installs them only on success, and keeps chunks with unsaved edits, active
+  subscribers or pending simulation work. Published snapshots survive eviction.
+- `src/World/FlatWorld.cpp` is the default terrain generator. The generator
+  runs before `IChunkStorage::Apply` replays edits. `ChunkStorage` is the
+  synchronous file backend. A world can also use an injected generator,
+  storage implementation and simulator set.
+- `src/World/Simulator/SimulatorManager.cpp` registers and dispatches block
+  simulators. `SandSimulator` owns its timers, deduplication and retry policy.
+  Simulators run under the world lock: read and commit through
+  `ISimulationContext`, never by re-entering the public World methods.
+- `src/World/BlockUpdateDispatcher.cpp` indexes subscriptions by chunk.
+  `BlockUpdateSubscription` owns each connection's inbox and coalesces edits
+  by position. Removing the last subscriber restarts the idle timer.
 - `src/Protocol/ChunkDataSerializer.cpp` encodes a chunk as a protocol-774
   Chunk Data and Light payload using the shared writers in
   `src/Protocol/PacketEncoding.h`.

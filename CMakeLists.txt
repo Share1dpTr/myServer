@@ -4,6 +4,20 @@ project(myServer LANGUAGES CXX)
 find_package(Threads REQUIRED)
 find_package(ZLIB 1.2.9 REQUIRED) # uncompress2
 
+add_library(WorldCore STATIC
+	src/World/BlockUpdateDispatcher.cpp
+	src/World/BlockUpdateSubscription.cpp
+	src/World/ChunkData.cpp
+	src/World/ChunkManager.cpp
+	src/World/FlatWorld.cpp
+	src/World/Simulator/SandSimulator.cpp
+	src/World/Simulator/SimulatorManager.cpp
+	src/World/Storage/ChunkStorage.cpp
+	src/World/World.cpp
+)
+target_compile_features(WorldCore PUBLIC cxx_std_20)
+target_link_libraries(WorldCore PUBLIC Threads::Threads)
+
 add_executable(myServer
 	src/main.cpp
 	src/Session/ConfigurationData.cpp
@@ -27,14 +41,9 @@ add_executable(myServer
 	src/Protocol/PlayerEntityEncoder.cpp
 	src/Protocol/PlayerMovementDecoder.cpp
 	src/Server.cpp
-	src/World/BlockUpdateSubscription.cpp
-	src/World/ChunkData.cpp
-	src/World/Storage/ChunkStorage.cpp
-	src/World/FlatWorld.cpp
-	src/World/World.cpp
 )
 target_compile_features(myServer PRIVATE cxx_std_20)
-target_link_libraries(myServer PRIVATE Threads::Threads ZLIB::ZLIB)
+target_link_libraries(myServer PRIVATE WorldCore Threads::Threads ZLIB::ZLIB)
 
 configure_file(favicon.png favicon.png COPYONLY)
 if(EXISTS "${PROJECT_SOURCE_DIR}/data/registry-774.snapshot")
@@ -51,15 +60,10 @@ if(BUILD_TESTING)
 		src/Game/GameLoop.cpp
 		src/Game/PlayerStateStorage.cpp
 		src/Game/PlayerRegistry.cpp
-		src/World/BlockUpdateSubscription.cpp
-		src/World/ChunkData.cpp
-		src/World/Storage/ChunkStorage.cpp
-		src/World/FlatWorld.cpp
-		src/World/World.cpp
 	)
 	target_compile_features(WorldTests PRIVATE cxx_std_20)
 	target_include_directories(WorldTests PRIVATE src)
-	target_link_libraries(WorldTests PRIVATE Threads::Threads)
+	target_link_libraries(WorldTests PRIVATE WorldCore Threads::Threads)
 	add_test(NAME WorldTests COMMAND WorldTests)
 	add_executable(CreativeInventoryDecoderTests
 		tests/CreativeInventoryDecoderTests.cpp
@@ -71,8 +75,8 @@ if(BUILD_TESTING)
 	add_executable(ChunkDataSerializerTests
 		tests/ChunkDataSerializerTests.cpp
 		src/Protocol/ChunkDataSerializer.cpp
-		src/World/ChunkData.cpp
 	)
+	target_link_libraries(ChunkDataSerializerTests PRIVATE WorldCore)
 	target_compile_features(ChunkDataSerializerTests PRIVATE cxx_std_20)
 	target_include_directories(ChunkDataSerializerTests PRIVATE src)
 	add_test(NAME ChunkDataSerializerTests COMMAND ChunkDataSerializerTests)

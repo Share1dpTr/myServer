@@ -11,7 +11,7 @@
 #include <optional>
 #include <span>
 
-/** @brief 协调区块、模拟和方块订阅。一次世界操作仅在入口获取世界锁。 */
+/** @brief 协调区块、模拟和方块订阅。加载期间释放世界锁，发布和操作时持锁。 */
 class World {
    public:
     using ChunkSnapshot = ChunkManager::Snapshot;

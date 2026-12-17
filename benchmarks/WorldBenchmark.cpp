@@ -85,6 +85,7 @@ class TimedStorage final : public IChunkStorage {
    public:
     TimedStorage(const std::filesystem::path& a_Path, SaveStats& a_Stats) : m_Backend(a_Path), m_Stats(a_Stats) {}
     void Apply(ChunkData& a_Chunk) const override { m_Backend.Apply(a_Chunk); }
+    void Forget(ChunkCoordinates a_Chunk) noexcept override { m_Backend.Forget(a_Chunk); }
     void SaveBlocks(ChunkCoordinates a_Chunk, std::span<const ChunkData::BlockEdit> a_Edits) override {
         const auto Start = Clock::now();
         m_Backend.SaveBlocks(a_Chunk, a_Edits);

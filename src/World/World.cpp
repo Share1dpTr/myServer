@@ -66,8 +66,9 @@ World::Stats World::GetStats() const {
 }
 
 World::ChunkSnapshot World::GetChunkSnapshot(ChunkCoordinates a_Coordinates, BlockUpdateSubscription* a_Subscriber) {
-    const std::lock_guard Lock(m_Mutex);
-    auto                  Snapshot = m_Chunks.GetSnapshot(a_Coordinates, AgeInTicks());
+    std::unique_lock Lock(m_Mutex);
+    m_Chunks.EnsureLoaded(a_Coordinates, Lock, m_AgeInTicks);
+    auto Snapshot = m_Chunks.GetSnapshot(a_Coordinates);
     if (a_Subscriber) { m_Updates.SubscribeLocked(a_Coordinates, *a_Subscriber); }
     return Snapshot;
 }
@@ -78,8 +79,10 @@ std::optional<BlockType> World::GetBlock(std::int32_t a_X, std::int32_t a_Y, std
     const auto X = SplitBlockCoordinate(a_X);
     const auto Z = SplitBlockCoordinate(a_Z);
 
-    const std::lock_guard Lock(m_Mutex);
-    return m_Chunks.GetOrLoad({X.Chunk, Z.Chunk}, AgeInTicks()).GetBlock(X.Local, a_Y, Z.Local);
+    std::unique_lock       Lock(m_Mutex);
+    const ChunkCoordinates Coordinates{X.Chunk, Z.Chunk};
+    m_Chunks.EnsureLoaded(Coordinates, Lock, m_AgeInTicks);
+    return m_Chunks.Loaded(Coordinates).GetBlock(X.Local, a_Y, Z.Local);
 }
 
 bool World::SetBlock(BlockPosition a_Target, BlockType a_Block, const BlockUpdateSubscription* a_Source) {
@@ -101,18 +104,22 @@ bool World::SetBlockImpl(BlockPosition                  a_Position,
 
     const ChunkCoordinates Coordinates{X.Chunk, Z.Chunk};
     std::unique_lock       Lock(m_Mutex);
-    const auto&            Chunk   = m_Chunks.GetOrLoad(Coordinates, AgeInTicks());
-    const auto             Current = Chunk.GetBlock(X.Local, a_Position.Y, Z.Local);
-
-    if (a_Support != std::nullopt) {
-        if ((Current != BlockType::Air) || !ChunkData::IsValidY(a_Support->Y)) { return false; }
-
-        const auto  SupportX = SplitBlockCoordinate(a_Support->X);
-        const auto  SupportZ = SplitBlockCoordinate(a_Support->Z);
-        const auto& Support  = m_Chunks.GetOrLoad({SupportX.Chunk, SupportZ.Chunk}, AgeInTicks());
-
-        if (Support.GetBlock(SupportX.Local, a_Support->Y, SupportZ.Local) == BlockType::Air) { return false; }
+    if (a_Support) {
+        if (!ChunkData::IsValidY(a_Support->Y)) { return false; }
+        const auto             SupportX = SplitBlockCoordinate(a_Support->X);
+        const auto             SupportZ = SplitBlockCoordinate(a_Support->Z);
+        const ChunkCoordinates Support{SupportX.Chunk, SupportZ.Chunk};
+        // 第二次加载可能释放锁，期间第一个区块可能被回收或修改。两者都就绪后再读取。
+        do {
+            m_Chunks.EnsureLoaded(Coordinates, Lock, m_AgeInTicks);
+            m_Chunks.EnsureLoaded(Support, Lock, m_AgeInTicks);
+        } while (!m_Chunks.Contains(Coordinates));
+        if (m_Chunks.Loaded(Support).GetBlock(SupportX.Local, a_Support->Y, SupportZ.Local) == BlockType::Air) { return false; }
+    } else {
+        m_Chunks.EnsureLoaded(Coordinates, Lock, m_AgeInTicks);
     }
+    const auto Current = m_Chunks.Loaded(Coordinates).GetBlock(X.Local, a_Position.Y, Z.Local);
+    if (a_Support && Current != BlockType::Air) { return false; }
     if (Current == a_Block) { return true; }
 
     const ChunkData::BlockEdit Edit{X.Local, a_Position.Y, Z.Local, a_Block};

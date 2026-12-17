@@ -177,7 +177,12 @@ int Server::Run() {
             Worker.Thread = std::jthread([&, ClientSocket, StatusIcon = m_StatusIcon](std::stop_token Stop) mutable {
                 Connection         Client(ClientSocket, std::move(StatusIcon), Configuration, SharedWorld, Players, Game, Packets);
                 std::stop_callback Interrupt(Stop, [ClientSocket] { shutdown(ClientSocket, SHUT_RDWR); });
-                Client.Handle();
+                try {
+                    Client.Handle();
+                } catch (const std::exception& Error) {
+                    // 区块首次访问时才会发现存档损坏，不让异常逃出连接线程。
+                    std::cerr << "Client session failed: " << Error.what() << '\n';
+                }
                 Worker.Done = true;
             });
         } catch (const std::system_error& Error) {

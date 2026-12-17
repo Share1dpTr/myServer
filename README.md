@@ -67,8 +67,24 @@ threshold use individual zlib streams. The server limits decoded packets to
 and world saves need no conversion.
 
 Each edited chunk stores its changed positions, including blocks replaced with
-air. The server applies those edits over the flat terrain on restart. Use
+air. The server applies those edits over the flat terrain on first access. Use
 one server process per world directory. Existing saves need no conversion.
+
+### On-demand chunk loading
+
+Opening the world acquires the directory lock without scanning or parsing
+chunk files. The first request for a chunk generates its terrain and reads
+only the corresponding `<x>_<z>.chunk` file. Concurrent requests for the same
+chunk share one load. The requesting thread still waits, but generation,
+disk reads and edit replay run outside the world lock. Only the finished
+chunk is published, with its revision and simulation schedule.
+
+Missing files use the generated terrain. An unreadable or malformed save
+fails that request instead of generating a replacement. The affected client
+session closes; the server logs the error and retries on the next request.
+When a clean idle chunk is evicted, the file backend also drops its cached
+edits or cached absence. Old snapshots remain readable. Active subscribers,
+pending simulation work and unsaved edits still prevent eviction.
 
 ### Asynchronous chunk saves
 
@@ -276,9 +292,9 @@ snapshot into the build directory.
 - `src/World/FlatWorld.cpp` is the default terrain generator. The generator
   runs before `IChunkStorage::Apply` replays edits. `ChunkStorage` is the
   synchronous file backend. Directory-based worlds use `ChunkSaveQueue`
-  by default. Injected backends default to `SaveMode::Synchronous`; to use
-  `SaveMode::Asynchronous` they must allow concurrent Apply and SaveBlocks
-  on different chunks. World::Flush waits for the revisions already submitted
+  by default. Injected backends default to `SaveMode::Synchronous`. Both
+  modes must allow concurrent Apply, SaveBlocks and Forget on different
+  chunks. Forget is a memory-only eviction hook. World::Flush waits for the revisions already submitted
   without holding the world lock.
 - `src/World/Simulator/SimulatorManager.cpp` registers and dispatches block
   simulators. `SandSimulator` owns its timers, deduplication and retry policy.

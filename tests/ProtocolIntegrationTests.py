@@ -2,6 +2,7 @@
 
 import base64
 import json
+from pathlib import Path
 import socket
 import struct
 import subprocess
@@ -244,8 +245,8 @@ class ProtocolIntegrationTests(unittest.TestCase):
         cls._start_server()
 
     @classmethod
-    def _start_server(cls, threshold=None):
-        args = [cls.executable, str(cls.port), cls.snapshot_path, f"{cls.snapshot_directory.name}/world"]
+    def _start_server(cls, threshold=None, world=None):
+        args = [cls.executable, str(cls.port), cls.snapshot_path, world or f"{cls.snapshot_directory.name}/world"]
         if threshold is not None:
             args.append(str(threshold))
         cls.server = subprocess.Popen(
@@ -261,6 +262,32 @@ class ProtocolIntegrationTests(unittest.TestCase):
             cls.server.terminate()
             cls.server.communicate()
             raise
+
+    def test_corrupt_chunk_isolated_to_requesting_session(self):
+        cls = type(self)
+        with tempfile.TemporaryDirectory() as world:
+            broken = Path(world) / "0_0.chunk"
+            broken.write_bytes(b"invalid")
+            cls.server.terminate()
+            cls.server.communicate(timeout=3)
+            try:
+                cls._start_server(world=world)
+                with self._connect() as player:
+                    self._enter_play(player, "FirstReader")
+                    while player.recv(4096):
+                        pass  # The server closes this session while preparing its first chunk batch.
+                self.assertIsNone(cls.server.poll())
+                self.assertEqual(broken.read_bytes(), b"invalid")
+                broken.write_bytes(b"myServer-chunk-edits-v1 0 0 0\n")
+                with self._connect() as player:
+                    self._enter_play(player, "AfterRepair")
+                    for _ in PLAY_INITIALIZATION_PACKET_IDS:
+                        read_packet(player)
+                    self._read_chunk_batch(player)
+            finally:
+                cls.server.terminate()
+                cls.server.communicate(timeout=3)
+                cls._start_server()
 
     def test_drop_one_and_stack_are_visible_to_later_players(self):
         def enter(connection, name, identity=None):

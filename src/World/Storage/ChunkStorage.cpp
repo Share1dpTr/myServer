@@ -28,19 +28,15 @@ std::string FileName(ChunkCoordinates a_Chunk) {
 }  // namespace
 
 ChunkStorage::ChunkStorage(std::filesystem::path a_Directory) : m_Directory(std::move(a_Directory)) {
+    // 只获取文件锁，读取Edits到内存交给 FindOrLoad()
+
     std::filesystem::create_directories(m_Directory);
     m_LockFd = open((m_Directory / ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (m_LockFd < 0) { throw std::system_error(errno, std::generic_category(), "open world lock"); }
-    try {
-        if (flock(m_LockFd, LOCK_EX | LOCK_NB) < 0) { throw std::system_error(errno, std::generic_category(), "lock world directory"); }
-        for (const auto& File : std::filesystem::directory_iterator(m_Directory)) {
-            if (File.path().extension() != ".chunk") { continue; }
-            auto [Coordinates, Changes] = ReadChunkEdits(File.path());
-            m_Chunks.emplace(Coordinates, std::make_shared<Edits>(std::move(Changes)));
-        }
-    } catch (...) {
+    if (flock(m_LockFd, LOCK_EX | LOCK_NB) < 0) {
+        const int Error = errno;
         close(m_LockFd);
-        throw;
+        throw std::system_error(Error, std::generic_category(), "lock world directory");
     }
 }
 
@@ -48,7 +44,7 @@ ChunkStorage::~ChunkStorage() {
     close(m_LockFd);
 }
 
-std::pair<ChunkCoordinates, ChunkStorage::Edits> ChunkStorage::ReadChunkEdits(const std::filesystem::path& a_Path) {
+ChunkStorage::Edits ChunkStorage::ReadChunkEdits(const std::filesystem::path& a_Path) {
     std::ifstream    Input(a_Path);
     const auto       Invalid = [&] { return std::runtime_error("Invalid chunk save: " + a_Path.string()); };
     ChunkCoordinates Coordinates{};
@@ -68,18 +64,46 @@ std::pair<ChunkCoordinates, ChunkStorage::Edits> ChunkStorage::ReadChunkEdits(co
     }
     Input >> std::ws;
     if (!Input.eof() || Input.bad()) { throw Invalid(); }
-    return {Coordinates, std::move(Changes)};
+    return Changes;
 }
 
-std::shared_ptr<const ChunkStorage::Edits> ChunkStorage::Find(ChunkCoordinates a_Chunk) const {
+// 从内存和磁盘中查找
+std::shared_ptr<const ChunkStorage::Edits> ChunkStorage::FindOrLoad(ChunkCoordinates a_Chunk) const {
+    {
+        // 从内存中查找
+        const std::lock_guard Lock(m_Mutex);
+        if (const auto It = m_Chunks.find(a_Chunk); It != m_Chunks.end()) { return It->second; }
+    }
+
+    // 从磁盘中查找
+    //  只把确实不存在的文件视为新地形。解析或读取失败时不缓存，避免覆盖损坏的存档。
+
+    const auto                   Path   = m_Directory / FileName(a_Chunk);
+    const auto                   Status = std::filesystem::symlink_status(Path);
+    std::shared_ptr<const Edits> Changes;
+    if (Status.type() != std::filesystem::file_type::not_found) {
+        if (!std::filesystem::is_regular_file(Status)) { throw std::runtime_error("Not a regular chunk save: " + Path.string()); }
+        Changes = std::make_shared<Edits>(ReadChunkEdits(Path));
+    }
+
+    // 缓存空结果，避免第一次同步写入时在世界锁内再次查盘。不能覆盖并发发布的版本。
     const std::lock_guard Lock(m_Mutex);
-    const auto            Entry = m_Chunks.find(a_Chunk);
-    return Entry == m_Chunks.end() ? nullptr : Entry->second;
+    return m_Chunks.try_emplace(a_Chunk, std::move(Changes)).first->second;
+}
+
+void ChunkStorage::Forget(ChunkCoordinates a_Chunk) noexcept {
+    const std::lock_guard Lock(m_Mutex);
+    m_Chunks.erase(a_Chunk);
+}
+
+std::size_t ChunkStorage::CachedChunkCount() const {
+    const std::lock_guard Lock(m_Mutex);
+    return m_Chunks.size();
 }
 
 // 在地形上恢复已保存的修改。
 void ChunkStorage::Apply(ChunkData& a_Chunk) const {
-    const auto Changes = Find(a_Chunk.m_Coordinates);
+    const auto Changes = FindOrLoad(a_Chunk.m_Coordinates);
     if (!Changes) { return; }
     for (const auto& [Index, Block] : *Changes) {
         const ChunkData::BlockEdit Edit{static_cast<std::int32_t>(Index % Width), ChunkData::MinY + static_cast<std::int32_t>(Index / Columns),
@@ -89,7 +113,7 @@ void ChunkStorage::Apply(ChunkData& a_Chunk) const {
 }
 
 void ChunkStorage::SaveBlocks(ChunkCoordinates a_Chunk, std::span<const ChunkData::BlockEdit> a_Edits) {
-    const auto Changes = Find(a_Chunk);
+    const auto Changes = FindOrLoad(a_Chunk);
     auto       Updated = Changes ? std::make_shared<Edits>(*Changes) : std::make_shared<Edits>();
     for (const auto& Edit : a_Edits) {
         const auto Index  = static_cast<std::size_t>(Edit.Y - ChunkData::MinY) * Columns + Edit.LocalZ * Width + Edit.LocalX;

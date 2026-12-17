@@ -5,9 +5,10 @@
 #include <system_error>
 #include <utility>
 
-ChunkManager::ChunkManager(Generator a_Generator, std::unique_ptr<IChunkStorage> a_Storage, OnLoaded a_OnLoaded)
+ChunkManager::ChunkManager(Generator a_Generator, std::unique_ptr<IChunkStorage> a_Storage, OnLoaded a_OnLoaded, SaveMode a_Mode)
     : m_Generator(std::move(a_Generator)), m_Storage(std::move(a_Storage)), m_OnLoaded(std::move(a_OnLoaded)) {
     if (!m_Generator || !m_OnLoaded) { throw std::invalid_argument("Missing chunk generator or load callback"); }
+    if (m_Storage && a_Mode == SaveMode::Asynchronous) { m_Saves = std::make_unique<ChunkSaveQueue>(*m_Storage); }
 }
 
 /**
@@ -69,11 +70,13 @@ const ChunkData& ChunkManager::Loaded(ChunkCoordinates a_Chunk) const {
 
 bool ChunkManager::Commit(ChunkCoordinates a_Chunk, std::span<const ChunkData::BlockEdit> a_Edits) {
     auto& Entry    = m_Chunks.at(a_Chunk);
-    // 已发布的快照保持只读。存盘前准备区块头和受影响的段，失败则丢弃候选版本。
+    // 入队前准备 COW 所需的内存，拒绝整批时不修改内存版本。
     auto  Copy     = Entry.Published ? std::make_shared<ChunkData>(*Entry.Data) : nullptr;
     auto& Data     = Copy ? *Copy : *Entry.Data;
     auto  Prepared = Data.PrepareEdits(a_Edits);
-    if (m_Storage) {
+    if (m_Saves) {
+        if (!m_Saves->Enqueue(a_Chunk, m_NextRevision, a_Edits)) { return false; }
+    } else if (m_Storage) {
         try {
             m_Storage->SaveBlocks(a_Chunk, a_Edits);
         } catch (const std::system_error& Error) {
@@ -107,6 +110,7 @@ void ChunkManager::EvictIdle(std::uint64_t a_Tick, const std::function<bool(Chun
     if (a_Tick % EvictionInterval != 0) { return; }
     std::erase_if(m_Chunks, [&](const auto& Entry) {
         const auto& [Coordinates, Chunk] = Entry;
-        return a_Tick - Chunk.LastUsedTick >= IdleTicks && !Chunk.HasUnsavedEdits && !a_IsInUse(Coordinates);
+        return a_Tick - Chunk.LastUsedTick >= IdleTicks && !Chunk.HasUnsavedEdits && !a_IsInUse(Coordinates) &&
+               (!m_Saves || !m_Saves->IsDirty(Coordinates));
     });
 }

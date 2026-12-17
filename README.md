@@ -67,9 +67,25 @@ threshold use individual zlib streams. The server limits decoded packets to
 and world saves need no conversion.
 
 Each edited chunk stores its changed positions, including blocks replaced with
-air. The server applies those edits over the flat terrain on restart. A block
-change is saved before it is applied in memory. Use one server process per
-world directory.
+air. The server applies those edits over the flat terrain on restart. Use
+one server process per world directory. Existing saves need no conversion.
+
+### Asynchronous chunk saves
+
+The server now acknowledges block changes after accepting the edit batch
+and applying it in memory, **not after the file is written**. One background
+writer groups edits for 50 ms from the first change to a chunk. Repeated
+edits to a position keep the latest value. The queue holds up to 1,024
+chunks and 262,144 position records including in-flight batches. If full,
+it rejects edits that need more space before changing the world. Failed
+writes remain dirty, prevent eviction, and retry after one second.
+
+Stop with Ctrl+C or SIGTERM. The server interrupts clients, finishes queued
+commands, stops ticking and flushes pending chunk edits. A failed shutdown
+flush is reported on stderr and returns a nonzero exit code. An abrupt kill,
+crash or power loss can lose recent changes. The batching delay is not a
+durability bound: a slow disk or repeated failures can extend it. File
+replacement does not include fsync. Player state saves remain synchronous.
 
 On disconnect, changed player state is saved by UUID in
 `players/<uuid>.player` under the selected world directory. On reconnect,
@@ -99,8 +115,11 @@ MYSERVER_METRICS=1 ./build/myServer 25565
 - `completed_jobs` and `rejected_jobs` are window totals. `queued_jobs` is the
   current backlog; `queue_peak` includes jobs carried over from the last window.
 - `loaded_chunks`, `dirty_chunks`, `pending_simulations` (including delayed
-  checks) and `online_players` are sampled at report time. Synchronous saves
-  keep dirty chunks at zero; memory-only worlds retain unsaved edits.
+  checks) and `online_players` are sampled at report time. Dirty chunks include
+  queued and in-flight saves, or modified chunks in memory-only worlds.
+- `pending_saves` counts dirty chunks in the async queue; `pending_edits`
+  counts position records including in-flight writes. `saved_batches`,
+  `save_failures` and `rejected_saves` are cumulative since startup.
 
 ## World stress benchmark
 
@@ -120,8 +139,8 @@ the files and remove the directories on exit. No existing save is opened.
 
 | Scenario | Default size | Timed operation |
 | --- | ---: | --- |
-| write_memory / write_cow / write_disk | 10,000 | One SetBlock at a new position in the same preloaded chunk. Only the COW case holds a fresh snapshot during every write. |
-| sand_memory / sand_disk | 1,000 | One World::Tick until all queued checks finish. Each sand block falls eight blocks in its own column. |
+| write_memory / write_cow / write_disk / write_async | 10,000 | One SetBlock at a new position in the same preloaded chunk. Only the COW case holds a fresh snapshot during every write. |
+| sand_memory / sand_disk / sand_async | 1,000 | One World::Tick until all queued checks finish. Each sand block falls eight blocks in its own column. |
 | chunk_load | 1,000 | First snapshot of a new flat chunk, including generation. |
 | chunk_eviction | 1,000 | One batch: tick 600 reclaiming all idle chunks. |
 
@@ -131,8 +150,12 @@ or reload). Latencies are in microseconds, with nearest-rank P99. For a
 single eviction batch use total time, not the percentile. `ops_per_s` is
 unpaced throughput, **not live TPS**. `over_50ms` counts individual
 operations over 50 ms; only sand rows measure whole world ticks.
-`save_ms` is the portion spent in successful synchronous SaveBlocks calls,
-including serialization and file replacement, not an fsync or device latency.
+Compare synchronous (`_disk`) and asynchronous (`_async`) rows using `wall_ms`:
+elapsed time from the first operation through the final flush, excluding
+setup and verification. `pending_before_flush` counts outstanding chunks and
+`flush_ms` measures the final wait. `save_calls` and `save_ms` measure successful
+backend writes including serialization and file replacement. Background
+work can overlap foreground work, so do not add `save_ms` to `wall_ms`.
 
 Compare repeated runs using the same build configuration and filesystem.
 Increasing `--writes` can be costly: the current backend rewrites the growing
@@ -247,13 +270,16 @@ snapshot into the build directory.
   simulation work and queues updates under that lock, then wakes connections
   after unlocking. The server and tests use the same library.
 - `src/World/ChunkManager.cpp` owns loaded chunks, revisions, copy-on-write
-  snapshots and idle eviction. It prepares changed sections before saving,
-  installs them only on success, and keeps chunks with unsaved edits, active
+  snapshots and idle eviction. It prepares changed sections before enqueueing,
+  installs them only on acceptance, and keeps chunks with unsaved edits, active
   subscribers or pending simulation work. Published snapshots survive eviction.
 - `src/World/FlatWorld.cpp` is the default terrain generator. The generator
   runs before `IChunkStorage::Apply` replays edits. `ChunkStorage` is the
-  synchronous file backend. A world can also use an injected generator,
-  storage implementation and simulator set.
+  synchronous file backend. Directory-based worlds use `ChunkSaveQueue`
+  by default. Injected backends default to `SaveMode::Synchronous`; to use
+  `SaveMode::Asynchronous` they must allow concurrent Apply and SaveBlocks
+  on different chunks. World::Flush waits for the revisions already submitted
+  without holding the world lock.
 - `src/World/Simulator/SimulatorManager.cpp` registers and dispatches block
   simulators. `SandSimulator` owns its timers, deduplication and retry policy.
   Simulators run under the world lock: read and commit through

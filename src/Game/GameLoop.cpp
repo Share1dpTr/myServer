@@ -111,15 +111,16 @@ void GameLoop::Run(std::stop_token a_Stop) {
     const auto    Start = Clock::now();
     ServerMetrics Metrics(Start);
     auto          NextTick = Start + TickInterval;
-    while (!a_Stop.stop_requested()) {
+    while (true) {
         std::function<void()> Job;
         {
             // 到达调度时间后优先推进世界，未执行的任务保留在队列里。
             std::unique_lock Lock(m_Mutex);
             const bool       HasJob = m_JobAvailable.wait_until(Lock, a_Stop, NextTick, [this] { return !m_Jobs.empty(); });
 
-            if (a_Stop.stop_requested()) { break; }
-            if (HasJob && Clock::now() < NextTick) {
+            // 停服时不再推进世界，但要执行完连接已经提交的操作和离线保存。
+            if (a_Stop.stop_requested() && m_Jobs.empty()) { break; }
+            if (HasJob && (a_Stop.stop_requested() || Clock::now() < NextTick)) {
                 Job = std::move(m_Jobs.front());
                 m_Jobs.pop_front();
             }
@@ -159,7 +160,10 @@ void GameLoop::LogMetrics(const ServerMetrics::Report& a_Report) {
                                 << " max_start_delay_ms=" << a_Report.MaxStartDelayMs << " skipped_ticks=" << a_Report.SkippedTicks
                                 << " completed_jobs=" << a_Report.CompletedJobs << " queued_jobs=" << Queued << " queue_peak=" << Peak
                                 << " rejected_jobs=" << Rejected << " loaded_chunks=" << Stats.LoadedChunks << " dirty_chunks=" << Stats.DirtyChunks
-                                << " pending_simulations=" << Stats.PendingSimulations << " online_players=" << Online << '\n';
+                                << " pending_simulations=" << Stats.PendingSimulations << " online_players=" << Online
+                                << " pending_saves=" << Stats.Saves.PendingChunks << " pending_edits=" << Stats.Saves.PendingEdits
+                                << " saved_batches=" << Stats.Saves.SavedBatches << " save_failures=" << Stats.Saves.Failures
+                                << " rejected_saves=" << Stats.Saves.Rejected << '\n';
 }
 
 GameLoop::Result GameLoop::Execute(std::int32_t a_EntityId, const Command& a_Command) {

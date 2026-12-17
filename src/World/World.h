@@ -17,16 +17,22 @@ class World {
     using ChunkSnapshot = ChunkManager::Snapshot;
 
     struct Stats {
-        std::size_t LoadedChunks;
-        std::size_t DirtyChunks;
-        std::size_t PendingSimulations;
+        std::size_t           LoadedChunks;
+        std::size_t           DirtyChunks;
+        std::size_t           PendingSimulations;
+        ChunkSaveQueue::Stats Saves;
     };
     [[nodiscard]] Stats GetStats() const;
 
     World();
-    explicit World(const std::filesystem::path& a_SaveDirectory);
-    // 注入地形、存储和模拟策略。具体实现不得回调需要重新获取世界锁的公开接口。
-    World(ChunkManager::Generator a_Generator, std::unique_ptr<IChunkStorage> a_Storage, SimulatorManager a_Simulators);
+    explicit World(const std::filesystem::path& a_SaveDirectory, SaveMode a_Mode = SaveMode::Asynchronous);
+    World(ChunkManager::Generator        a_Generator,
+          std::unique_ptr<IChunkStorage> a_Storage,
+          SimulatorManager               a_Simulators,
+          SaveMode                       a_Mode = SaveMode::Synchronous);
+
+    // 等待调用前已排队的区块修改写完，不持有世界锁。无后端时没有待写任务。
+    [[nodiscard]] bool Flush() { return m_Chunks.Flush(); }
 
     BlockUpdateDispatcher& BlockUpdates() { return m_Updates; }
 
@@ -54,7 +60,7 @@ class World {
      * @param a_Source 负责自行回复操作者的订阅，可为空。
      * @param a_Target 要写入的世界方块坐标。
      * @param a_Block 写入后的方块类型。
-     * @return Y 超出世界高度或保存失败时返回 false。
+     * @return Y 无效、保存队列满或同步存储失败时返回 false。异步模式成功仅代表已接受修改。
      */
     [[nodiscard]] bool SetBlock(BlockPosition a_Target, BlockType a_Block, const BlockUpdateSubscription* a_Source = nullptr);
 
@@ -70,7 +76,7 @@ class World {
 
     bool SetBlockImpl(BlockPosition a_Position, BlockType a_Block, const BlockUpdateSubscription* a_Source, std::optional<BlockPosition> a_Support);
 
-    // 调用方已持锁；只有保存和内存提交都成功后才安排模拟和通知。
+    // 调用方已持锁；只有提交成功后才安排模拟和通知。
     bool CommitBlockEdits(ChunkCoordinates                      a_Chunk,
                           std::span<const ChunkData::BlockEdit> a_Edits,
                           const BlockUpdateSubscription*        a_Source,

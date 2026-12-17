@@ -36,7 +36,7 @@ ChunkStorage::ChunkStorage(std::filesystem::path a_Directory) : m_Directory(std:
         for (const auto& File : std::filesystem::directory_iterator(m_Directory)) {
             if (File.path().extension() != ".chunk") { continue; }
             auto [Coordinates, Changes] = ReadChunkEdits(File.path());
-            m_Chunks.emplace(Coordinates, std::move(Changes));
+            m_Chunks.emplace(Coordinates, std::make_shared<Edits>(std::move(Changes)));
         }
     } catch (...) {
         close(m_LockFd);
@@ -71,11 +71,17 @@ std::pair<ChunkCoordinates, ChunkStorage::Edits> ChunkStorage::ReadChunkEdits(co
     return {Coordinates, std::move(Changes)};
 }
 
-// 恢复之前保存的区块数据 （这一版实现的是保存对区块的修改，不直接保存区块）
+std::shared_ptr<const ChunkStorage::Edits> ChunkStorage::Find(ChunkCoordinates a_Chunk) const {
+    const std::lock_guard Lock(m_Mutex);
+    const auto            Entry = m_Chunks.find(a_Chunk);
+    return Entry == m_Chunks.end() ? nullptr : Entry->second;
+}
+
+// 在地形上恢复已保存的修改。
 void ChunkStorage::Apply(ChunkData& a_Chunk) const {
-    const auto Entry = m_Chunks.find(a_Chunk.m_Coordinates);
-    if (Entry == m_Chunks.end()) { return; }
-    for (const auto& [Index, Block] : Entry->second) {
+    const auto Changes = Find(a_Chunk.m_Coordinates);
+    if (!Changes) { return; }
+    for (const auto& [Index, Block] : *Changes) {
         const ChunkData::BlockEdit Edit{static_cast<std::int32_t>(Index % Width), ChunkData::MinY + static_cast<std::int32_t>(Index / Columns),
                                         static_cast<std::int32_t>(Index / Width % Width), Block};
         a_Chunk.SetBlock(Edit.LocalX, Edit.Y, Edit.LocalZ, Edit.Block);
@@ -83,11 +89,11 @@ void ChunkStorage::Apply(ChunkData& a_Chunk) const {
 }
 
 void ChunkStorage::SaveBlocks(ChunkCoordinates a_Chunk, std::span<const ChunkData::BlockEdit> a_Edits) {
-    auto& Changes = m_Chunks[a_Chunk];
-    auto  Updated = Changes;
+    const auto Changes = Find(a_Chunk);
+    auto       Updated = Changes ? std::make_shared<Edits>(*Changes) : std::make_shared<Edits>();
     for (const auto& Edit : a_Edits) {
-        const auto Index = static_cast<std::size_t>(Edit.Y - ChunkData::MinY) * Columns + Edit.LocalZ * Width + Edit.LocalX;
-        Updated[Index]   = Edit.Block;
+        const auto Index  = static_cast<std::size_t>(Edit.Y - ChunkData::MinY) * Columns + Edit.LocalZ * Width + Edit.LocalX;
+        (*Updated)[Index] = Edit.Block;
     }
 
     const auto Path = m_Directory / FileName(a_Chunk);
@@ -96,9 +102,10 @@ void ChunkStorage::SaveBlocks(ChunkCoordinates a_Chunk, std::span<const ChunkDat
     std::ofstream Output;
     Output.exceptions(std::ios::failbit | std::ios::badbit);
     Output.open(Temp, std::ios::trunc);
-    Output << Format << ' ' << a_Chunk.X << ' ' << a_Chunk.Z << ' ' << Updated.size() << '\n';
-    for (const auto& [Position, Block] : Updated) { Output << Position << ' ' << BlockNames[static_cast<std::size_t>(Block)] << '\n'; }
+    Output << Format << ' ' << a_Chunk.X << ' ' << a_Chunk.Z << ' ' << Updated->size() << '\n';
+    for (const auto& [Position, Block] : *Updated) { Output << Position << ' ' << BlockNames[static_cast<std::size_t>(Block)] << '\n'; }
     Output.close();
     std::filesystem::rename(Temp, Path);
-    Changes.swap(Updated);
+    const std::lock_guard Lock(m_Mutex);
+    m_Chunks[a_Chunk] = std::move(Updated);
 }

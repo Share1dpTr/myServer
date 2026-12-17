@@ -13,6 +13,7 @@ add_library(WorldCore STATIC
 	src/World/Simulator/SandSimulator.cpp
 	src/World/Simulator/SimulatorManager.cpp
 	src/World/Storage/ChunkStorage.cpp
+	src/World/Storage/ChunkSaveQueue.cpp
 	src/World/World.cpp
 )
 target_compile_features(WorldCore PUBLIC cxx_std_20)
@@ -59,6 +60,11 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+	add_executable(AsyncStorageTests tests/AsyncStorageTests.cpp)
+	target_include_directories(AsyncStorageTests PRIVATE src)
+	target_link_libraries(AsyncStorageTests PRIVATE WorldCore)
+	add_test(NAME AsyncStorageTests COMMAND AsyncStorageTests)
+	set_tests_properties(AsyncStorageTests PROPERTIES TIMEOUT 20)
 	add_test(NAME WorldBenchmarkSmoke COMMAND WorldBenchmark --writes 65 --sand 257 --chunks 16)
 	set_tests_properties(WorldBenchmarkSmoke PROPERTIES TIMEOUT 60)
 	find_package(Python3 COMPONENTS Interpreter REQUIRED)

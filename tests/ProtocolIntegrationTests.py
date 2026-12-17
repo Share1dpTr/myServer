@@ -388,8 +388,11 @@ class ProtocolIntegrationTests(unittest.TestCase):
                 self.assertEqual(read_packet(player), b"\x04" + encode_varint(sequence))
 
         cls = type(self)
-        cls.server.terminate()
-        cls.server.communicate(timeout=3)
+        # An unfinished handshake must not prevent shutdown from flushing accepted edits.
+        with self._connect():
+            cls.server.terminate()
+            _, errors = cls.server.communicate(timeout=3)
+            self.assertEqual(cls.server.returncode, 0, errors)
         cls._start_server()
         with self._connect() as player:
             enter_test_area(player)

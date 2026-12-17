@@ -4,6 +4,8 @@
 
 #include <filesystem>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -25,7 +27,10 @@ class ChunkStorage final : public IChunkStorage {
 
     static std::pair<ChunkCoordinates, Edits> ReadChunkEdits(const std::filesystem::path& a_Path);
 
-    std::filesystem::path                                             m_Directory;
-    std::unordered_map<ChunkCoordinates, Edits, ChunkCoordinatesHash> m_Chunks;
-    int                                                               m_LockFd = -1;
+    std::filesystem::path                                                                    m_Directory;
+    // 只在获取和发布已保存版本时加锁，不在锁内复制、重放或写文件。
+    mutable std::mutex                                                                       m_Mutex;
+    std::unordered_map<ChunkCoordinates, std::shared_ptr<const Edits>, ChunkCoordinatesHash> m_Chunks;
+    std::shared_ptr<const Edits>                                                             Find(ChunkCoordinates a_Chunk) const;
+    int                                                                                      m_LockFd = -1;
 };

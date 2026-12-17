@@ -333,7 +333,7 @@ bool TestSandSaveAndRetry() {
         AdvanceTicks(WorldUnderTest, 4);  // 保存一次中途移动，随后重启。
     }
     {
-        World WorldUnderTest(Directory.Path);
+        World WorldUnderTest(Directory.Path, SaveMode::Synchronous);  // 同步后端失败时仍应拒绝整批修改。
         if (WorldUnderTest.GetBlock(0, 67, 0) != BlockType::Air || WorldUnderTest.GetBlock(0, 66, 0) != BlockType::Sand) {
             std::cerr << "Sand and its former position were not saved together\n";
             return false;
@@ -365,7 +365,9 @@ bool TestSandSaveAndRetry() {
         std::cerr << "Eviction must retain the chunk with a pending sand check, but not the settled one\n";
         return false;
     }
-    AdvanceTicks(Reloaded, 120);
+    AdvanceTicks(Reloaded, 119);
+    if (!Reloaded.Flush()) { return false; }
+    Reloaded.Tick();
     if (Reloaded.LoadedChunkCount() != 0) {
         std::cerr << "The chunk should be evicted after the sand settles\n";
         return false;

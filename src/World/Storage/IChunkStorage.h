@@ -4,6 +4,9 @@
 
 #include <span>
 
+enum class SaveMode { Synchronous, Asynchronous };
+
+// 异步模式下，单个写线程调用 SaveBlocks，其他区块的 Apply 可以与它并发。
 class IChunkStorage {
    public:
     virtual ~IChunkStorage()                                                                         = default;

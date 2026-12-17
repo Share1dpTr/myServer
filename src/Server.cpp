@@ -12,6 +12,7 @@
 #include "World/World.h"
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <list>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -27,10 +29,19 @@
 #include <vector>
 
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 namespace {
+
+// 信号可能投递到任意线程；只设置无锁标志，退出和排空在主线程执行。
+std::atomic_flag StopRequested{};
+
+struct ClientWorker {
+    std::atomic_bool Done{false};
+    std::jthread     Thread;
+};
 
 constexpr char Base64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -88,7 +99,7 @@ bool Server::LoadStatusIcon(std::string& a_Icon) {
 }
 
 bool Server::StartListening() {
-    m_Listener = socket(AF_INET, SOCK_STREAM, 0);
+    m_Listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (m_Listener < 0) {
         std::cerr << "socket: " << std::strerror(errno) << '\n';
         return false;
@@ -130,30 +141,57 @@ int Server::Run() {
     }
 
     // 忽略 SIGPIPE 信号，以防止在客户端断开连接时导致服务器崩溃。
+    const auto RequestStop = [](int) { StopRequested.test_and_set(); };
     std::signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGINT, RequestStop);
+    std::signal(SIGTERM, RequestStop);
     if (!StartListening()) { return 1; }
 
     const auto Players = std::make_shared<PlayerRegistry>();
-    const auto Game    = std::make_shared<GameLoop>(SharedWorld, Players, PlayerStateStorage(m_WorldDirectory));
+    auto       Game    = std::make_shared<GameLoop>(SharedWorld, Players, PlayerStateStorage(m_WorldDirectory));
     const auto Packets = std::make_shared<SessionPackets>(m_Framing);
     std::cout << Connection::VersionName << " listening on port " << m_Port << '\n';
-    while (true) {
+
+    std::list<ClientWorker> Clients;
+    int                     Status = 0;
+    pollfd                  Listener{m_Listener, POLLIN, 0};
+    while (!StopRequested.test()) {
+        Clients.remove_if([](const ClientWorker& Worker) { return Worker.Done.load(); });
+        const int Ready = poll(&Listener, 1, 100);
+        if (Ready == 0 || (Ready < 0 && errno == EINTR)) { continue; }
+        if (Ready < 0) {
+            std::cerr << "poll: " << std::strerror(errno) << '\n';
+            Status = 1;
+            break;
+        }
         const int ClientSocket = accept(m_Listener, nullptr, nullptr);
         if (ClientSocket < 0) {
-            // 如果 accept 调用被中断（例如，由于信号处理），则继续循环以重新尝试接受连接。
-            if (errno == EINTR) { continue; }
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { continue; }
             std::cerr << "accept: " << std::strerror(errno) << '\n';
-            return 1;
+            Status = 1;
+            break;
         }
 
+        auto& Worker = Clients.emplace_back();
         try {
-            std::thread([ClientSocket, StatusIcon = m_StatusIcon, Configuration, SharedWorld, Players, Game, Packets]() mutable {
-                Connection Client(ClientSocket, std::move(StatusIcon), Configuration, SharedWorld, Players, Game, Packets);
+            Worker.Thread = std::jthread([&, ClientSocket, StatusIcon = m_StatusIcon](std::stop_token Stop) mutable {
+                Connection         Client(ClientSocket, std::move(StatusIcon), Configuration, SharedWorld, Players, Game, Packets);
+                std::stop_callback Interrupt(Stop, [ClientSocket] { shutdown(ClientSocket, SHUT_RDWR); });
                 Client.Handle();
-            }).detach();
+                Worker.Done = true;
+            });
         } catch (const std::system_error& Error) {
+            Clients.pop_back();
             std::cerr << "Could not start client thread: " << Error.what() << '\n';
             close(ClientSocket);
         }
     }
+    for (auto& Worker : Clients) { Worker.Thread.request_stop(); }
+    Clients.clear();  // join 所有连接，此后不再产生玩家命令
+    Game.reset();     // 排空已接收的命令并停止 Tick
+    if (!SharedWorld->Flush()) {
+        std::cerr << "Failed to flush world during shutdown\n";
+        return 1;
+    }
+    return Status;
 }

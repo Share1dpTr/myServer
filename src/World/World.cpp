@@ -25,14 +25,16 @@ class World::SimulationContext final : public ISimulationContext {
 
 World::World() : World(FlatWorld::FillTerrain, nullptr, SimulatorManager::Defaults()) {}
 
-World::World(const std::filesystem::path& a_SaveDirectory)
-    : World(FlatWorld::FillTerrain, std::make_unique<ChunkStorage>(a_SaveDirectory), SimulatorManager::Defaults()) {}
+World::World(const std::filesystem::path& a_SaveDirectory, SaveMode a_Mode)
+    : World(FlatWorld::FillTerrain, std::make_unique<ChunkStorage>(a_SaveDirectory), SimulatorManager::Defaults(), a_Mode) {}
 
-World::World(ChunkManager::Generator a_Generator, std::unique_ptr<IChunkStorage> a_Storage, SimulatorManager a_Simulators)
+World::World(ChunkManager::Generator a_Generator, std::unique_ptr<IChunkStorage> a_Storage, SimulatorManager a_Simulators, SaveMode a_Mode)
     : m_Simulators(std::move(a_Simulators)),
-      m_Chunks(std::move(a_Generator),
-               std::move(a_Storage),
-               [this](const ChunkData& Chunk, std::uint64_t Tick) { m_Simulators.OnChunkLoaded(Chunk, Tick); }),
+      m_Chunks(
+          std::move(a_Generator),
+          std::move(a_Storage),
+          [this](const ChunkData& Chunk, std::uint64_t Tick) { m_Simulators.OnChunkLoaded(Chunk, Tick); },
+          a_Mode),
       m_Updates(m_Mutex, [this](ChunkCoordinates Chunk) { m_Chunks.Touch(Chunk, AgeInTicks()); }) {}
 
 void World::Tick() {
@@ -59,7 +61,8 @@ std::size_t World::LoadedChunkCount() const {
 
 World::Stats World::GetStats() const {
     const std::lock_guard Lock(m_Mutex);
-    return {m_Chunks.Size(), m_Chunks.DirtyCount(), m_Simulators.PendingTaskCount()};
+    const auto            Storage = m_Chunks.GetStorageStats();
+    return {m_Chunks.Size(), Storage.DirtyChunks, m_Simulators.PendingTaskCount(), Storage.Saves};
 }
 
 World::ChunkSnapshot World::GetChunkSnapshot(ChunkCoordinates a_Coordinates, BlockUpdateSubscription* a_Subscriber) {

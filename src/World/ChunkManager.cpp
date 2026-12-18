@@ -1,12 +1,21 @@
 #include "ChunkManager.h"
+#include "../Concurrency/ThreadPool.h"
 
+#include <exception>
 #include <iostream>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
 
-ChunkManager::ChunkManager(Generator a_Generator, std::unique_ptr<IChunkStorage> a_Storage, OnLoaded a_OnLoaded, SaveMode a_Mode)
-    : m_Generator(std::move(a_Generator)), m_Storage(std::move(a_Storage)), m_OnLoaded(std::move(a_OnLoaded)) {
+ChunkManager::ChunkManager(Generator                      a_Generator,
+                           std::unique_ptr<IChunkStorage> a_Storage,
+                           OnLoaded                       a_OnLoaded,
+                           SaveMode                       a_Mode,
+                           bool                           a_ParallelGeneration)
+    : m_ParallelGeneration(a_ParallelGeneration),
+      m_Generator(std::move(a_Generator)),
+      m_Storage(std::move(a_Storage)),
+      m_OnLoaded(std::move(a_OnLoaded)) {
     if (!m_Generator || !m_OnLoaded) { throw std::invalid_argument("Missing chunk generator or load callback"); }
     if (m_Storage && a_Mode == SaveMode::Asynchronous) { m_Saves = std::make_unique<ChunkSaveQueue>(*m_Storage); }
 }
@@ -14,66 +23,135 @@ ChunkManager::ChunkManager(Generator a_Generator, std::unique_ptr<IChunkStorage>
 // 构造新的区块
 std::shared_ptr<ChunkData> ChunkManager::Prepare(ChunkCoordinates a_Chunk) {
     auto Data = std::make_shared<ChunkData>(a_Chunk);
-    {
+    if (m_ParallelGeneration) {
+        m_Generator(*Data);
+    } else {
         const std::lock_guard Lock(m_GeneratorMutex);
         m_Generator(*Data);
     }
-    if (m_Storage) { m_Storage->Apply(*Data); }  // 恢复保存的修改操作
+    if (m_Storage) { m_Storage->Apply(*Data); }
     return Data;
 }
 
 /**
- * @brief 确保指定区块已加载，并刷新其最后访问时间。
+ * @brief 请求加载区块
  *
- * 区块未加载时，首个请求线程在世界锁外生成地形、重放存档，再持锁发布区块并初始化物理模拟。
- * 同一区块的并发请求等待本次加载完成。加载失败时，加载线程和等待线程都会抛出相应异常。
+ * 不等待生成或读盘。同一区块的并发请求共享一次加载结果。
  *
  * @param a_Chunk 目标区块坐标。
- * @param[in,out] a_Lock 调用方已持有的世界锁。加载或等待期间会临时释放，返回或传播加载异常前会重新获取。
- * @param a_Age 世界当前 Tick 计数，用于在访问或发布区块时读取最新时刻。
- * @note 其他区块可能在解锁期间被回收，调用后应重新获取其引用或迭代器。
+ * @param a_Wakeup 连接唤醒fd，可为空。异步加载成功或失败后通知仍存活的等待者。
+ * @param a_Pool 执行地形生成和存档读取的共享线程池。
+ * @param a_Mutex 世界锁，后台线程发布区块时也使用这把锁。
+ * @param a_Age 世界 Tick 计数，用于刷新访问时间和安排加载后的物理模拟。
+ *
+ * @return 区块已驻留时返回已就绪的 shared_future；
+ *         区块正在排队或加载时返回有效但尚未就绪的 shared_future；
+ *         线程池拒绝任务时返回无效的 shared_future，调用方可稍后重试。
+ *
+ * @note 就绪后调用 get() 检查加载异常。成功只表示区块已发布，不包含快照，也不阻止回收。
  */
-void ChunkManager::EnsureLoaded(ChunkCoordinates a_Chunk, std::unique_lock<std::mutex>& a_Lock, const std::atomic<std::uint64_t>& a_Age) {
-    while (true) {
-        if (const auto Existing = m_Chunks.find(a_Chunk); Existing != m_Chunks.end()) {
-            Existing->second.LastUsedTick = a_Age.load(std::memory_order_relaxed);
-            return;
-        }
-        // 如果其他线程正在加载当前区块，那么当前线程就等待它加载完成，而不是重复加载。
-        if (const auto It = m_Loading.find(a_Chunk); It != m_Loading.end()) {
-            const auto State = It->second;
-            State->Ready.wait(a_Lock, [&] { return State->Done; });
-            if (State->Error) { std::rethrow_exception(State->Error); }
-            continue;
-        }
-        break;
+std::shared_future<void> ChunkManager::RequestLoad(ChunkCoordinates                               a_Chunk,
+                                                   std::weak_ptr<BlockUpdateSubscription::Wakeup> a_Wakeup,
+                                                   ThreadPool&                                    a_Pool,
+                                                   std::mutex&                                    a_Mutex,
+                                                   const std::atomic<std::uint64_t>&              a_Age) {
+    // 区块已经加载到内存
+    if (Contains(a_Chunk)) {
+        Touch(a_Chunk, a_Age.load(std::memory_order_relaxed));
+
+        // 创建一个已经完成的 future
+        static const auto Ready = [] {
+            std::promise<void> Done;
+            Done.set_value();
+            return Done.get_future().share();
+        }();
+        return Ready;
     }
 
+    // 其他线程正在加载这个区块
+    if (const auto It = m_Loading.find(a_Chunk); It != m_Loading.end()) {
+        if (!a_Wakeup.expired()) { It->second->Waiters.insert(std::move(a_Wakeup)); }  // 加入唤醒fd
+        return It->second->Ready;
+    }
+
+    // 没有其它区块加载，此时加入线程池
     const auto State = std::make_shared<LoadState>();
+    if (!a_Wakeup.expired()) { State->Waiters.insert(std::move(a_Wakeup)); }
+
     m_Loading.emplace(a_Chunk, State);
     try {
-        a_Lock.unlock();
-        auto Data = Prepare(a_Chunk);
-        a_Lock.lock();
+        auto Job = a_Pool.Submit([this, a_Chunk, State, &a_Mutex, &a_Age] { LoadAndPublish(a_Chunk, State, a_Mutex, a_Age); });
+        if (Job.valid()) { return State->Ready; }
+    } catch (...) {
+        m_Loading.erase(a_Chunk);
+        throw;
+    }
+    m_Loading.erase(a_Chunk);
+    return {};
+}
 
-        // 使用实际发布时刻安排模拟和回收，不能使用慢加载之前的旧 Tick。
+// 构造新的区块并发布
+// 同步访问与异步预取共用同一份加载状态。只有首次请求者负责准备和发布。
+void ChunkManager::LoadAndPublish(ChunkCoordinates                  a_Chunk,
+                                  const std::shared_ptr<LoadState>& a_State,
+                                  std::mutex&                       a_Mutex,
+                                  const std::atomic<std::uint64_t>& a_Age) {
+    std::unique_lock Lock(a_Mutex, std::defer_lock);
+    try {
+        // 计算密集型可以交给多个线程并行处理
+        auto Data = Prepare(a_Chunk);
+
+        // 发布版本号，哈希表等临界变量需要保护
+        Lock.lock();
         const auto Tick  = a_Age.load(std::memory_order_relaxed);
         Data->m_Revision = m_NextRevision++;
         m_Chunks.emplace(a_Chunk, CachedChunk{Data, Tick});
         m_OnLoaded(*Data, Tick);
+        a_State->Done.set_value();
     } catch (...) {
-        if (!a_Lock.owns_lock()) { a_Lock.lock(); }
-        State->Error = std::current_exception();
+        if (!Lock.owns_lock()) { Lock.lock(); }
         m_Chunks.erase(a_Chunk);
         if (m_Storage) { m_Storage->Forget(a_Chunk); }
+        a_State->Done.set_exception(std::current_exception());
     }
     m_Loading.erase(a_Chunk);
-    State->Done = true;
-    State->Ready.notify_all();
-    if (State->Error) { std::rethrow_exception(State->Error); }
+    Lock.unlock();
+    // 唤醒等待这个区块加载的其它线程
+    for (const auto& Waiter : a_State->Waiters) {
+        if (const auto Signal = Waiter.lock()) { Signal->Notify(); }
+    }
 }
 
-// 调用方已确保区块就绪，发布后写入必须保留快照。
+/**
+ * @brief 同步入口：确保指定区块已加载，并刷新其最后访问时间。
+ * @param a_Chunk 目标区块坐标。
+ * @param[in,out] a_Lock 调用方持有的世界锁，等待或加载时释放，返回或传播异常前重新获取。
+ * @param a_Age 用于在访问或发布时读取最新世界 Tick。
+ * @note 其他区块在此期间可能被回收，不得跨调用保留引用或迭代器。
+ */
+void ChunkManager::EnsureLoaded(ChunkCoordinates a_Chunk, std::unique_lock<std::mutex>& a_Lock, const std::atomic<std::uint64_t>& a_Age) {
+    while (!Contains(a_Chunk)) {
+        const auto It = m_Loading.find(a_Chunk);
+        if (It != m_Loading.end()) {
+            const auto State = It->second;
+            a_Lock.unlock();
+            State->Ready.wait();
+            a_Lock.lock();
+            State->Ready.get();
+        } else {
+            const auto State = std::make_shared<LoadState>();
+            m_Loading.emplace(a_Chunk, State);
+            a_Lock.unlock();
+            LoadAndPublish(a_Chunk, State, *a_Lock.mutex(), a_Age);
+            a_Lock.lock();
+            State->Ready.get();
+        }
+    }
+    Touch(a_Chunk, a_Age.load(std::memory_order_relaxed));
+}
+
+// 获取区块快照
+// 调用方需要确保该区块已经读入内存中，后续修改不能影响已经发布的快照内容。
 ChunkManager::Snapshot ChunkManager::GetSnapshot(ChunkCoordinates a_Chunk) {
     auto& Entry     = m_Chunks.at(a_Chunk);
     Entry.Published = true;

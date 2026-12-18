@@ -160,10 +160,10 @@ void GameLoop::LogMetrics(const ServerMetrics::Report& a_Report) {
                                 << " max_start_delay_ms=" << a_Report.MaxStartDelayMs << " skipped_ticks=" << a_Report.SkippedTicks
                                 << " completed_jobs=" << a_Report.CompletedJobs << " queued_jobs=" << Queued << " queue_peak=" << Peak
                                 << " rejected_jobs=" << Rejected << " loaded_chunks=" << Stats.LoadedChunks << " dirty_chunks=" << Stats.DirtyChunks
-                                << " pending_simulations=" << Stats.PendingSimulations << " online_players=" << Online
-                                << " pending_saves=" << Stats.Saves.PendingChunks << " pending_edits=" << Stats.Saves.PendingEdits
-                                << " saved_batches=" << Stats.Saves.SavedBatches << " save_failures=" << Stats.Saves.Failures
-                                << " rejected_saves=" << Stats.Saves.Rejected << '\n';
+                                << " loading_chunks=" << Stats.LoadingChunks << " pending_simulations=" << Stats.PendingSimulations
+                                << " online_players=" << Online << " pending_saves=" << Stats.Saves.PendingChunks
+                                << " pending_edits=" << Stats.Saves.PendingEdits << " saved_batches=" << Stats.Saves.SavedBatches
+                                << " save_failures=" << Stats.Saves.Failures << " rejected_saves=" << Stats.Saves.Rejected << '\n';
 }
 
 GameLoop::Result GameLoop::Execute(std::int32_t a_EntityId, const Command& a_Command) {

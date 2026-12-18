@@ -48,6 +48,8 @@ constexpr auto        PlayerSyncInterval    = std::chrono::milliseconds(50);
 constexpr std::size_t MaxDeferredPackets    = 128;
 constexpr std::size_t MaxDeferredBytes      = 2 * 1024 * 1024;
 constexpr std::size_t ChunksPerLoop         = 8;
+constexpr std::size_t MaxPrefetch           = 16;
+constexpr auto        QueueRetryDelay       = std::chrono::milliseconds(10);
 constexpr std::size_t BatchByteTarget       = 1024 * 1024;  // 达到目标后结束本批，最多多准备一个区块，给 2 MiB 出站队列留出余量。
 
 bool LogChunkBatches() {
@@ -156,7 +158,9 @@ bool PlaySession::QueueDuePlayPackets(Clock::time_point a_Now, KeepAliveState& a
 Clock::time_point PlaySession::NextPlayWakeTime(Clock::time_point a_PacketDeadline, const KeepAliveState& a_KeepAlive) const {
     const auto PlayerSync = IsPlayerReady() ? m_NextPlayerSync : Clock::time_point::max();
     const auto NextBatch  = !m_ChangingView && !m_ChunkBatch && m_Outbox.Empty() ? m_View.NextBatchTime() : Clock::time_point::max();
-    return std::min({a_PacketDeadline, a_KeepAlive.NextSend, NextBatch, m_View.AcknowledgmentDeadline(), PlayerSync, m_Outbox.Deadline(),
+    const auto NextStep =
+        !m_ChangingView && m_ChunkBatch && m_ChunkOutbox.Empty() && m_Outbox.Empty() ? m_ChunkBatch->NextStep : Clock::time_point::max();
+    return std::min({a_PacketDeadline, a_KeepAlive.NextSend, NextBatch, NextStep, m_View.AcknowledgmentDeadline(), PlayerSync, m_Outbox.Deadline(),
                      m_ChunkOutbox.Deadline()});
 }
 
@@ -193,8 +197,8 @@ bool PlaySession::SendPlayInitialization() {
 }
 
 bool PlaySession::UpdateChunkView(ChunkCoordinates a_Center) {
-    // 视区变化时只提交已经取过快照的前缀，剩余坐标由新视区重新调度。
-    if (m_ChunkBatch && !m_ChunkBatch->Frames.empty() && !QueuePreparedBatch()) { return false; }
+    // 位置更新后我们选择取消旧的准备批次，按照新的视区重新调度。
+    CancelPreparingBatch();
     if (!m_Outbox.Enqueue(Protocol774::BuildViewPositionPayload(a_Center.X, a_Center.Z))) { return false; }
 
     const auto UnloadedChunks = m_View.MoveCenter(a_Center);
@@ -208,15 +212,71 @@ bool PlaySession::UpdateChunkView(ChunkCoordinates a_Center) {
     return true;
 }
 
+// 未开始发送的旧批次直接取消；已开始写入的批次必须完整发完。
+void PlaySession::CancelPreparingBatch() {
+    //*注意 m_ChunkOutbox 是一整批一整批发送的，m_ChunkOutbox 非空自然就表示 m_ChunkBatch 还有待发送的区块
+    if (m_ChunkBatch == std::nullopt || !m_ChunkOutbox.Empty()) { return; }
+    const auto& Batch = *m_ChunkBatch;
+    if (!Batch.Frames.empty()) { m_BlockUpdates->ForgetChunks(std::span(Batch.Chunks).first(Batch.Frames.size())); }
+    m_ChunkBatch.reset();
+}
+
+/**
+ * @brief 非阻塞地推进当前批次的异步区块加载进度。
+ *
+ * 使用有界滑动窗口预取区块，最多同时保留 MaxPrefetch 个尚未领取结果的加载请求，并按区块发送顺序检查加载结果。
+ *
+ * 线程池拒绝任务时延迟重试；队首任务尚未完成时，返回事件循环，等待工作线程通过 eventfd 唤醒连接。
+ *
+ * @return 当前批次所有区块均已确认加载成功时返回 true，尚需等待加载或重试时返回 false。
+ * @note 本函数不获取区块快照、不登记方块更新订阅，也不负责区块序列化和网络发送。
+ */
+bool PlaySession::AdvanceChunkLoads() {
+    auto& Batch = *m_ChunkBatch;  // 当前区块批次发送的进度
+
+    // 未到下一次执行时间返回false
+    if (Batch.NextStep != Clock::time_point::max() && Clock::now() < Batch.NextStep) { return false; }
+    Batch.NextStep = Clock::time_point::min();
+
+    while (Batch.Loaded < Batch.Chunks.size()) {
+        while (Batch.Loading.size() < MaxPrefetch && Batch.Loaded + Batch.Loading.size() < Batch.Chunks.size()) {
+            auto Ready = m_World.RequestChunk(Batch.Chunks[Batch.Loaded + Batch.Loading.size()], m_Wakeup);
+            if (!Ready.valid()) {
+                Batch.NextStep = Clock::now() + QueueRetryDelay;
+                return false;
+            }
+            Batch.Loading.push_back(std::move(Ready));
+        }
+
+        // 非阻塞检查队首任务是否完成
+        auto& Next = Batch.Loading.front();
+        if (Next.wait_for(Clock::duration::zero()) != std::future_status::ready) {
+            // 任务尚未完成，处理其它事情
+            Batch.NextStep = Clock::time_point::max();
+            return false;
+        }
+        Next.get();
+        Batch.Loading.pop_front();
+        ++Batch.Loaded;
+    }
+    return true;
+}
+
 // 从当前区块批次 `m_ChunkBatch` 拿出一批区块坐标，经过预处理后压入 `m_ChunkBatch.Frame`。
 // 如果准备完毕，则调用 `QueuePreparedBatch()` 将区块压入待发送队列
 bool PlaySession::PrepareChunkBatchSlice() {
+    if (!AdvanceChunkLoads()) { return true; }
     auto&      Batch = *m_ChunkBatch;
     const auto End   = std::min(Batch.Frames.size() + ChunksPerLoop, Batch.Chunks.size());
     while (Batch.Frames.size() < End) {
         // 共享只读快照，释放世界锁后再查帧缓存或序列化。
-        const auto Snapshot = m_World.GetChunkSnapshot(Batch.Chunks[Batch.Frames.size()], m_BlockUpdates.get());
-        auto       Frame    = m_Packets.FrameChunk(*Snapshot);
+        const auto Snapshot = m_World.TryGetChunkSnapshot(Batch.Chunks[Batch.Frames.size()], m_BlockUpdates.get());
+        if (!Snapshot) {
+            // 慢批次的早期区块可能已被回收，此时还未放入发送队列，可以安全重试。
+            CancelPreparingBatch();
+            return true;
+        }
+        auto Frame = m_Packets.FrameChunk(*Snapshot);
         if (Frame.empty()) { return false; }
         Batch.PreparedBytes += Frame.size();
         Batch.Frames.push_back(std::move(Frame));
@@ -250,8 +310,10 @@ bool PlaySession::QueuePreparedBatch() {
 // 决定 Play 循环这一轮要往 socket 发送哪个队列：普通包，还是当前区块批次。
 bool PlaySession::FlushPlayOutput() {
     if (Clock::now() >= m_Outbox.Deadline()) { return false; }
-    if (m_ChunkBatch == std::nullopt) { return m_Outbox.Flush(m_Socket); }     // 没有待发送区块时更新普通包(玩家位置等)
-    if (m_ChunkOutbox.Empty() && !PrepareChunkBatchSlice()) { return false; }  // 出站区块缓冲为空时准备新的待发送区块
+    if (!m_ChunkOutbox.Empty()) { return m_ChunkOutbox.Flush(m_Socket); }
+    if (!m_Outbox.Flush(m_Socket)) { return false; }  // 不能在普通包写到一半时插入区块批次，批次开始后也不能插入普通包。
+    if (!m_Outbox.Empty() || !m_ChunkBatch || m_ChangingView) { return true; }
+    if (!PrepareChunkBatchSlice()) { return false; }
     return m_ChunkOutbox.Flush(m_Socket);
 }
 
@@ -544,14 +606,14 @@ void PlaySession::RunPlayLoop() {
         }
 
         // 如果下一轮马上有事可做，就跳过下面的 poll()，直接回到循环开头。
-        if ((!m_GameResult.valid() && !m_DeferredPackets.empty()) || (m_ChunkBatch && m_ChunkOutbox.Empty())) { continue; }
+        if (!m_GameResult.valid() && !m_DeferredPackets.empty()) { continue; }
 
         const auto WakeTime   = std::min(IdleDeadline, NextPlayWakeTime(PacketDeadline, KeepAlive));
         const auto BeforePoll = Clock::now();
         if (WakeTime <= BeforePoll) { continue; }
         const auto Timeout = static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(WakeTime - BeforePoll).count());
 
-        const bool HasOutput    = m_ChunkBatch ? !m_ChunkOutbox.Empty() : !m_Outbox.Empty();
+        const bool HasOutput    = !m_ChunkOutbox.Empty() || !m_Outbox.Empty();
         // 即使玩法包队列已满，也继续监听对端关闭发送方向（TCP FIN）。
         const auto SocketEvents = static_cast<short>(POLLRDHUP | (CanRead ? POLLIN : 0) | (HasOutput ? POLLOUT : 0));
         pollfd     Events[]{{m_Socket, SocketEvents, 0}, {m_Wakeup->Fd(), POLLIN, 0}};

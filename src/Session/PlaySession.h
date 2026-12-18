@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
@@ -54,6 +55,9 @@ class PlaySession {
         std::vector<std::vector<std::uint8_t>> Frames;             // 已封装、尚未移入出站队列的区块帧
         std::size_t                            PreparedBytes = 0;  // 本批已准备的区块帧总字节数，不含批次开始帧和结束帧
         std::size_t                            Written       = 0;  // 已经完整写入 socket 的区块数
+        std::size_t                            Loaded        = 0;  // 按发送次序确认就绪的前缀
+        std::deque<std::shared_future<void>>   Loading;            // 存储异步区块加载消息队列
+        std::chrono::steady_clock::time_point  NextStep = std::chrono::steady_clock::time_point::min();
     };
 
     bool SendPlayInitialization();
@@ -87,6 +91,8 @@ class PlaySession {
      */
     bool UpdateChunkView(ChunkCoordinates a_Center);
 
+    void CancelPreparingBatch();
+    bool AdvanceChunkLoads();
     bool PrepareChunkBatchSlice();
     bool QueuePreparedBatch();
     bool FlushPlayOutput();

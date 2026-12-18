@@ -5,6 +5,7 @@ find_package(Threads REQUIRED)
 find_package(ZLIB 1.2.9 REQUIRED) # uncompress2
 
 add_library(WorldCore STATIC
+	src/Concurrency/ThreadPool.cpp
 	src/World/BlockUpdateDispatcher.cpp
 	src/World/BlockUpdateSubscription.cpp
 	src/World/ChunkData.cpp
@@ -24,15 +25,12 @@ target_include_directories(WorldBenchmark PRIVATE src)
 target_link_libraries(WorldBenchmark PRIVATE WorldCore)
 target_compile_definitions(WorldBenchmark PRIVATE BENCHMARK_CONFIG="$<CONFIG>")
 
-add_executable(myServer
-	src/main.cpp
-	src/Session/ConfigurationData.cpp
+add_library(PlayCore STATIC
 	src/Game/BlockInteraction.cpp
 	src/Game/GameLoop.cpp
 	src/Game/ServerMetrics.cpp
 	src/Game/PlayerStateStorage.cpp
 	src/Game/PlayerRegistry.cpp
-	src/Session/Connection.cpp
 	src/Session/ChunkBatchScheduler.cpp
 	src/Protocol/ChunkDataSerializer.cpp
 	src/Session/ChunkView.cpp
@@ -47,10 +45,17 @@ add_executable(myServer
 	src/Protocol/PlayerActionDecoder.cpp
 	src/Protocol/PlayerEntityEncoder.cpp
 	src/Protocol/PlayerMovementDecoder.cpp
+)
+target_link_libraries(PlayCore PUBLIC WorldCore ZLIB::ZLIB)
+
+add_executable(myServer
+	src/main.cpp
+	src/Session/ConfigurationData.cpp
+	src/Session/Connection.cpp
 	src/Server.cpp
 )
 target_compile_features(myServer PRIVATE cxx_std_20)
-target_link_libraries(myServer PRIVATE WorldCore Threads::Threads ZLIB::ZLIB)
+target_link_libraries(myServer PRIVATE PlayCore)
 
 configure_file(favicon.png favicon.png COPYONLY)
 if(EXISTS "${PROJECT_SOURCE_DIR}/data/registry-774.snapshot")
@@ -60,6 +65,11 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+	add_executable(AsyncPlayTests tests/AsyncPlayTests.cpp)
+	target_include_directories(AsyncPlayTests PRIVATE src)
+	target_link_libraries(AsyncPlayTests PRIVATE PlayCore)
+	add_test(NAME AsyncPlayTests COMMAND AsyncPlayTests)
+	set_tests_properties(AsyncPlayTests PROPERTIES TIMEOUT 15)
 	add_executable(ChunkLoadingTests tests/ChunkLoadingTests.cpp)
 	target_include_directories(ChunkLoadingTests PRIVATE src)
 	target_link_libraries(ChunkLoadingTests PRIVATE WorldCore)
@@ -73,17 +83,10 @@ if(BUILD_TESTING)
 	add_test(NAME WorldBenchmarkSmoke COMMAND WorldBenchmark --writes 65 --sand 257 --chunks 16)
 	set_tests_properties(WorldBenchmarkSmoke PROPERTIES TIMEOUT 60)
 	find_package(Python3 COMPONENTS Interpreter REQUIRED)
-	add_executable(WorldTests
-		tests/WorldTests.cpp
-		src/Game/BlockInteraction.cpp
-		src/Game/GameLoop.cpp
-		src/Game/ServerMetrics.cpp
-		src/Game/PlayerStateStorage.cpp
-		src/Game/PlayerRegistry.cpp
-	)
+	add_executable(WorldTests tests/WorldTests.cpp)
 	target_compile_features(WorldTests PRIVATE cxx_std_20)
 	target_include_directories(WorldTests PRIVATE src)
-	target_link_libraries(WorldTests PRIVATE WorldCore Threads::Threads)
+	target_link_libraries(WorldTests PRIVATE PlayCore)
 	add_test(NAME WorldTests COMMAND WorldTests)
 	add_executable(CreativeInventoryDecoderTests
 		tests/CreativeInventoryDecoderTests.cpp

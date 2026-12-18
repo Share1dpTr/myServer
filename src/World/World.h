@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../Concurrency/ThreadPool.h"
 #include "BlockUpdateDispatcher.h"
 #include "ChunkManager.h"
 #include "Simulator/SimulatorManager.h"
@@ -21,6 +22,7 @@ class World {
         std::size_t           DirtyChunks;
         std::size_t           PendingSimulations;
         ChunkSaveQueue::Stats Saves;
+        std::size_t           LoadingChunks;
     };
     [[nodiscard]] Stats GetStats() const;
 
@@ -29,7 +31,8 @@ class World {
     World(ChunkManager::Generator        a_Generator,
           std::unique_ptr<IChunkStorage> a_Storage,
           SimulatorManager               a_Simulators,
-          SaveMode                       a_Mode = SaveMode::Synchronous);
+          SaveMode                       a_Mode  = SaveMode::Synchronous,
+          ChunkLoadOptions               a_Loads = {});
 
     // 等待调用前已排队的区块修改写完，不持有世界锁。无后端时没有待写任务。
     [[nodiscard]] bool Flush() { return m_Chunks.Flush(); }
@@ -48,6 +51,10 @@ class World {
      * @note 互斥操作，使用 `std::mutex` 上锁
      */
     [[nodiscard]] ChunkSnapshot GetChunkSnapshot(ChunkCoordinates a_Coordinates, BlockUpdateSubscription* a_Subscriber = nullptr);
+
+    [[nodiscard]] std::shared_future<void> RequestChunk(ChunkCoordinates a_Chunk, std::weak_ptr<BlockUpdateSubscription::Wakeup> a_Wakeup = {});
+
+    [[nodiscard]] ChunkSnapshot TryGetChunkSnapshot(ChunkCoordinates a_Chunk, BlockUpdateSubscription* a_Subscriber = nullptr);
 
     /**
      * @brief 读取指定世界方块坐标的方块，必要时生成所在区块。
@@ -85,6 +92,7 @@ class World {
     std::atomic<std::uint64_t> m_AgeInTicks{0};
     mutable std::mutex         m_Mutex;
     SimulatorManager           m_Simulators;  // 方块物理模拟器管理器
-    ChunkManager               m_Chunks;
-    BlockUpdateDispatcher      m_Updates;  // 订阅者管理器,负责订阅，注销和通知
+    ChunkManager               m_Chunks;      // 区块管理器
+    BlockUpdateDispatcher      m_Updates;     // 订阅者管理器,负责订阅，注销和通知
+    ThreadPool                 m_Loaders;
 };

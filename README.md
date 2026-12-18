@@ -75,9 +75,30 @@ one server process per world directory. Existing saves need no conversion.
 Opening the world acquires the directory lock without scanning or parsing
 chunk files. The first request for a chunk generates its terrain and reads
 only the corresponding `<x>_<z>.chunk` file. Concurrent requests for the same
-chunk share one load. The requesting thread still waits, but generation,
-disk reads and edit replay run outside the world lock. Only the finished
-chunk is published, with its revision and simulation schedule.
+chunk share one load. Generation, disk reads and edit replay run outside
+the world lock. Only the finished chunk is published, with its revision
+and simulation schedule.
+
+Each world owns a bounded pool (four workers, 256 queued tasks by default).
+Play sessions prefetch up to 16 chunks each, in view order. On a full queue
+they retry after 10 ms rather than reading files on the connection thread.
+Workers mark results ready before signaling each waiting connection's
+`eventfd`. While waiting, the Play loop can process input, ordinary writes,
+timers and disconnects. It does not block on a future or spin polling it.
+Workers may finish out of order, but the session takes snapshots and
+subscribes in send order only after the batch is ready. A view change drops
+an unsent batch. Previously submitted loads can still populate the shared
+cache; they hold only weak references to the wakeups. Once a batch starts
+writing, it finishes without interleaving other packets.
+
+For C++ callers, `World::RequestChunk` returns a shared completion future
+(invalid on saturation). A ready future reports load errors through `get()`.
+`TryGetChunkSnapshot` only accesses resident data and can return empty if
+the chunk was evicted. Synchronous world APIs still wait for or perform
+the same load on a miss. Built-in flat terrain generation runs in parallel.
+Injected generators remain serialized unless they opt in via
+`ChunkLoadOptions::ParallelGeneration`; the options also set worker count
+and queue capacity. The separate save worker is unchanged.
 
 Missing files use the generated terrain. An unreadable or malformed save
 fails that request instead of generating a replacement. The affected client
@@ -130,6 +151,8 @@ MYSERVER_METRICS=1 ./build/myServer 25565
   A slow command can increase both without increasing MSPT.
 - `completed_jobs` and `rejected_jobs` are window totals. `queued_jobs` is the
   current backlog; `queue_peak` includes jobs carried over from the last window.
+- `loading_chunks` counts distinct chunks currently queued or being prepared,
+  including synchronous loads. It does not count duplicate requests.
 - `loaded_chunks`, `dirty_chunks`, `pending_simulations` (including delayed
   checks) and `online_players` are sampled at report time. Dirty chunks include
   queued and in-flight saves, or modified chunks in memory-only worlds.
@@ -265,6 +288,8 @@ snapshot into the build directory.
 ## Source layout
 
 - `src/main.cpp` handles command-line arguments.
+- `src/Concurrency/ThreadPool.h` provides nonblocking submission, futures
+  and shutdown draining for a bounded FIFO of tasks.
 - `src/Session/ConfigurationData.cpp` loads and validates the configuration snapshot.
 - `src/Server.cpp` owns the listening socket and loads the server icon.
 - `src/Session/Connection.cpp` owns the client socket and handles Handshake, Status, Login,

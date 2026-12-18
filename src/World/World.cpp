@@ -23,19 +23,29 @@ class World::SimulationContext final : public ISimulationContext {
     Wakeups& m_Wakeups;
 };
 
-World::World() : World(FlatWorld::FillTerrain, nullptr, SimulatorManager::Defaults()) {}
+World::World() : World(FlatWorld::FillTerrain, nullptr, SimulatorManager::Defaults(), SaveMode::Synchronous, {.ParallelGeneration = true}) {}
 
 World::World(const std::filesystem::path& a_SaveDirectory, SaveMode a_Mode)
-    : World(FlatWorld::FillTerrain, std::make_unique<ChunkStorage>(a_SaveDirectory), SimulatorManager::Defaults(), a_Mode) {}
+    : World(FlatWorld::FillTerrain,
+            std::make_unique<ChunkStorage>(a_SaveDirectory),
+            SimulatorManager::Defaults(),
+            a_Mode,
+            {.ParallelGeneration = true}) {}
 
-World::World(ChunkManager::Generator a_Generator, std::unique_ptr<IChunkStorage> a_Storage, SimulatorManager a_Simulators, SaveMode a_Mode)
+World::World(ChunkManager::Generator        a_Generator,
+             std::unique_ptr<IChunkStorage> a_Storage,
+             SimulatorManager               a_Simulators,
+             SaveMode                       a_Mode,
+             ChunkLoadOptions               a_Loads)
     : m_Simulators(std::move(a_Simulators)),
       m_Chunks(
           std::move(a_Generator),
           std::move(a_Storage),
           [this](const ChunkData& Chunk, std::uint64_t Tick) { m_Simulators.OnChunkLoaded(Chunk, Tick); },
-          a_Mode),
-      m_Updates(m_Mutex, [this](ChunkCoordinates Chunk) { m_Chunks.Touch(Chunk, AgeInTicks()); }) {}
+          a_Mode,
+          a_Loads.ParallelGeneration),
+      m_Updates(m_Mutex, [this](ChunkCoordinates Chunk) { m_Chunks.Touch(Chunk, AgeInTicks()); }),
+      m_Loaders(a_Loads.Workers, a_Loads.QueueCapacity) {}
 
 void World::Tick() {
     Wakeups PendingWakeups;
@@ -62,12 +72,28 @@ std::size_t World::LoadedChunkCount() const {
 World::Stats World::GetStats() const {
     const std::lock_guard Lock(m_Mutex);
     const auto            Storage = m_Chunks.GetStorageStats();
-    return {m_Chunks.Size(), Storage.DirtyChunks, m_Simulators.PendingTaskCount(), Storage.Saves};
+    return {m_Chunks.Size(), Storage.DirtyChunks, m_Simulators.PendingTaskCount(), Storage.Saves, m_Chunks.LoadingCount()};
+}
+
+// 请求异步加载区块，无需线程等待
+std::shared_future<void> World::RequestChunk(ChunkCoordinates a_Chunk, std::weak_ptr<BlockUpdateSubscription::Wakeup> a_Wakeup) {
+    const std::lock_guard Lock(m_Mutex);
+    return m_Chunks.RequestLoad(a_Chunk, std::move(a_Wakeup), m_Loaders, m_Mutex, m_AgeInTicks);
+}
+
+// 尝试获取一个已经加载到内存中的区块只读快照，不等待加载完成，如果不在内存中直接返回空，一般用于异步加载
+World::ChunkSnapshot World::TryGetChunkSnapshot(ChunkCoordinates a_Chunk, BlockUpdateSubscription* a_Subscriber) {
+    const std::lock_guard Lock(m_Mutex);
+    if (!m_Chunks.Contains(a_Chunk)) { return {}; }
+    m_Chunks.Touch(a_Chunk, AgeInTicks());
+    auto Snapshot = m_Chunks.GetSnapshot(a_Chunk);
+    if (a_Subscriber) { m_Updates.SubscribeLocked(a_Chunk, *a_Subscriber); }
+    return Snapshot;
 }
 
 World::ChunkSnapshot World::GetChunkSnapshot(ChunkCoordinates a_Coordinates, BlockUpdateSubscription* a_Subscriber) {
     std::unique_lock Lock(m_Mutex);
-    m_Chunks.EnsureLoaded(a_Coordinates, Lock, m_AgeInTicks);
+    m_Chunks.EnsureLoaded(a_Coordinates, Lock, m_AgeInTicks);  // 保证加载区块，从内存/磁盘 或者直接生成一块新的区块
     auto Snapshot = m_Chunks.GetSnapshot(a_Coordinates);
     if (a_Subscriber) { m_Updates.SubscribeLocked(a_Coordinates, *a_Subscriber); }
     return Snapshot;

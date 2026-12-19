@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -51,6 +52,24 @@ constexpr std::size_t ChunksPerLoop         = 8;
 constexpr std::size_t MaxPrefetch           = 16;
 constexpr auto        QueueRetryDelay       = std::chrono::milliseconds(10);
 constexpr std::size_t BatchByteTarget       = 1024 * 1024;  // 达到目标后结束本批，最多多准备一个区块，给 2 MiB 出站队列留出余量。
+
+// 从选定批次开始计时，不能因切片、重试或区块就绪而重置。0 只关闭时间限制。
+Clock::time_point BatchPrepareDeadline(Clock::time_point a_StartedAt) {
+    static const auto Budget = [] {
+        constexpr auto Default = std::chrono::milliseconds(75);
+        const auto*    Value   = std::getenv("MYSERVER_CHUNK_BATCH_MS");
+        if (!Value) { return Default; }
+        const auto*   End       = Value + std::strlen(Value);
+        std::uint32_t Millis    = 0;
+        const auto [Ptr, Error] = std::from_chars(Value, End, Millis);
+        if (Error != std::errc{} || Ptr != End) {
+            std::cerr << "Invalid MYSERVER_CHUNK_BATCH_MS, using " << Default.count() << " ms\n";
+            return Default;
+        }
+        return std::chrono::milliseconds(Millis);
+    }();
+    return Budget.count() == 0 ? Clock::time_point::max() : a_StartedAt + Budget;
+}
 
 bool LogChunkBatches() {
     static const bool Enabled = [] {
@@ -149,7 +168,8 @@ bool PlaySession::QueueDuePlayPackets(Clock::time_point a_Now, KeepAliveState& a
         const auto Chunks = m_View.DueBatch(a_Now);
         if (Chunks.empty()) { return true; }
         m_ChunkBatch.emplace();
-        m_ChunkBatch->StartedAt = a_Now;
+        m_ChunkBatch->StartedAt       = a_Now;
+        m_ChunkBatch->PrepareDeadline = BatchPrepareDeadline(a_Now);
         m_ChunkBatch->Chunks.assign(Chunks.begin(), Chunks.end());
     }
     return true;
@@ -158,8 +178,12 @@ bool PlaySession::QueueDuePlayPackets(Clock::time_point a_Now, KeepAliveState& a
 Clock::time_point PlaySession::NextPlayWakeTime(Clock::time_point a_PacketDeadline, const KeepAliveState& a_KeepAlive) const {
     const auto PlayerSync = IsPlayerReady() ? m_NextPlayerSync : Clock::time_point::max();
     const auto NextBatch  = !m_ChangingView && !m_ChunkBatch && m_Outbox.Empty() ? m_View.NextBatchTime() : Clock::time_point::max();
-    const auto NextStep =
-        !m_ChangingView && m_ChunkBatch && m_ChunkOutbox.Empty() && m_Outbox.Empty() ? m_ChunkBatch->NextStep : Clock::time_point::max();
+    auto       NextStep   = Clock::time_point::max();
+    if (!m_ChangingView && m_ChunkBatch && m_ChunkOutbox.Empty() && m_Outbox.Empty()) {
+        NextStep = m_ChunkBatch->NextStep;
+        // 已有帧才设置超时唤醒；首块尚未就绪时仍等 eventfd，避免在过期时间点空转。
+        if (!m_ChunkBatch->Frames.empty()) { NextStep = std::min(NextStep, m_ChunkBatch->PrepareDeadline); }
+    }
     return std::min({a_PacketDeadline, a_KeepAlive.NextSend, NextBatch, NextStep, m_View.AcknowledgmentDeadline(), PlayerSync, m_Outbox.Deadline(),
                      m_ChunkOutbox.Deadline()});
 }
@@ -265,9 +289,11 @@ bool PlaySession::AdvanceChunkLoads() {
 // 从当前区块批次 `m_ChunkBatch` 拿出一批区块坐标，经过预处理后压入 `m_ChunkBatch.Frame`。
 // 如果准备完毕，则调用 `QueuePreparedBatch()` 将区块压入待发送队列
 bool PlaySession::PrepareChunkBatchSlice() {
-    auto&      Batch = *m_ChunkBatch;
-    const auto End   = std::min(Batch.Frames.size() + ChunksPerLoop, Batch.Chunks.size());
-    while (Batch.Frames.size() < End) {
+    auto&      Batch    = *m_ChunkBatch;
+    const auto SliceEnd = Batch.Frames.size() + ChunksPerLoop;
+    while (Batch.Frames.size() < Batch.Chunks.size() && Batch.PreparedBytes < BatchByteTarget) {
+        if (!Batch.Frames.empty() && Clock::now() >= Batch.PrepareDeadline) { break; }  // 超时就不等待慢的区块加载了，立即发送已处理区块
+        if (Batch.Frames.size() == SliceEnd) { return true; }
         if (!AdvanceChunkLoads()) { return true; }
 
         // 流水线发送队首区块
@@ -281,10 +307,7 @@ bool PlaySession::PrepareChunkBatchSlice() {
         if (Frame.empty()) { return false; }
         Batch.PreparedBytes += Frame.size();
         Batch.Frames.push_back(std::move(Frame));
-        if (Batch.PreparedBytes >= BatchByteTarget) { break; }
     }
-    // 当前批次是否还需要继续准备数据，而不是立即发送。
-    if (Batch.Frames.size() < Batch.Chunks.size() && Batch.PreparedBytes < BatchByteTarget) { return true; }
     return QueuePreparedBatch();
 }
 

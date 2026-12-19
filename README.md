@@ -87,9 +87,9 @@ Workers mark results ready before signaling each waiting connection's
 timers and disconnects. It does not block on a future or spin polling it.
 Workers may finish out of order. As soon as the next chunk in send order
 is ready, the session takes its snapshot, subscribes and encodes the frame
-while workers load later chunks. A slow chunk pauses the ordered prefix,
-not the connection. Updates to visible chunks go out normally. Changes to
-prepared chunks are coalesced by position and sent after the batch.
+while workers load later chunks. A slow chunk cannot hold an already
+prepared prefix indefinitely. Updates to visible chunks go out normally.
+Changes to prepared chunks are coalesced by position and sent after the batch.
 
 A view change discards an unsent batch, its subscriptions and its deferred
 updates. Previously submitted loads can still populate the shared cache;
@@ -232,10 +232,19 @@ is the rate the scheduler uses for subsequent batches after clamping. Neither
 is a measurement of the number of chunks actually rendered per tick.
 
 Connections use TCP_NODELAY. The server encodes up to eight chunks per
-event-loop iteration. It queues Batch Start when the batch is complete or
-the prepared frames reach 1 MiB, without waiting for any prefetched tail.
+event-loop iteration. It sends the prepared prefix when the batch is
+complete, reaches 1 MiB, or has spent **75 ms** in preparation. The clock
+starts at batch selection and includes time waiting for background loads.
+The deadline wakes the connection even if the next load has not finished.
+No empty batch is sent: if the first frame is late, it goes out as soon as
+it is ready. This is a soft preparation limit, not a socket write deadline.
 Only the queued prefix consumes the send budget. Remaining chunks are
 scheduled against the current view after acknowledgment.
+
+Set `MYSERVER_CHUNK_BATCH_MS` to a positive integer to tune the time budget,
+or `0` to disable only the time limit. Smaller values can lower first-chunk
+latency but require more acknowledgments and may slow full-view delivery.
+See the [loopback comparison](benchmarks/BASELINE.md#区块分批发送复测2026-12-19).
 
 ## Capturing a connection
 

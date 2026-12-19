@@ -52,6 +52,7 @@ class PlaySession {
      */
     struct PendingChunkBatch {
         std::chrono::steady_clock::time_point                StartedAt;          // 开始准备本批区块的时刻
+        std::chrono::steady_clock::time_point                PrepareDeadline;    // 首帧就绪后该批次的截止时间，超出时间需要立即发送
         std::vector<ChunkCoordinates>                        Chunks;             // 按发送顺序排列的候选坐标，入队时只保留已准备的部分
         std::vector<std::vector<std::uint8_t>>               Frames;             // 已封装、尚未移入出站队列的区块帧
         std::size_t                                          PreparedBytes = 0;  // 本批已准备的区块帧总字节数，不含批次开始帧和结束帧

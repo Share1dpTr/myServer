@@ -85,11 +85,16 @@ they retry after 10 ms rather than reading files on the connection thread.
 Workers mark results ready before signaling each waiting connection's
 `eventfd`. While waiting, the Play loop can process input, ordinary writes,
 timers and disconnects. It does not block on a future or spin polling it.
-Workers may finish out of order, but the session takes snapshots and
-subscribes in send order only after the batch is ready. A view change drops
-an unsent batch. Previously submitted loads can still populate the shared
-cache; they hold only weak references to the wakeups. Once a batch starts
-writing, it finishes without interleaving other packets.
+Workers may finish out of order. As soon as the next chunk in send order
+is ready, the session takes its snapshot, subscribes and encodes the frame
+while workers load later chunks. A slow chunk pauses the ordered prefix,
+not the connection. Updates to visible chunks go out normally. Changes to
+prepared chunks are coalesced by position and sent after the batch.
+
+A view change discards an unsent batch, its subscriptions and its deferred
+updates. Previously submitted loads can still populate the shared cache;
+they hold only weak references to the wakeups. Once a batch starts writing,
+it finishes without interleaving other packets.
 
 For C++ callers, `World::RequestChunk` returns a shared completion future
 (invalid on saturation). A ready future reports load errors through `get()`.
@@ -226,10 +231,11 @@ different stages:
 is the rate the scheduler uses for subsequent batches after clamping. Neither
 is a measurement of the number of chunks actually rendered per tick.
 
-Connections use TCP_NODELAY. The server prepares up to eight chunks per
-event-loop iteration and queues Batch Start only once the batch is ready.
-Reaching 1 MiB of prepared chunk frames or moving the view center ends
-preparation early. Remaining chunks are scheduled against the current view.
+Connections use TCP_NODELAY. The server encodes up to eight chunks per
+event-loop iteration. It queues Batch Start when the batch is complete or
+the prepared frames reach 1 MiB, without waiting for any prefetched tail.
+Only the queued prefix consumes the send budget. Remaining chunks are
+scheduled against the current view after acknowledgment.
 
 ## Capturing a connection
 

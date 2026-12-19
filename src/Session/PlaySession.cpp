@@ -222,54 +222,55 @@ void PlaySession::CancelPreparingBatch() {
 }
 
 /**
- * @brief 非阻塞地推进当前批次的异步区块加载进度。
+ * @brief 非阻塞地推进当前批次的异步区块加载进度
  *
  * 使用有界滑动窗口预取区块，最多同时保留 MaxPrefetch 个尚未领取结果的加载请求，并按区块发送顺序检查加载结果。
  *
  * 线程池拒绝任务时延迟重试；队首任务尚未完成时，返回事件循环，等待工作线程通过 eventfd 唤醒连接。
  *
- * @return 当前批次所有区块均已确认加载成功时返回 true，尚需等待加载或重试时返回 false。
+ * @return 队首已就绪并成功领取时返回 true；否则返回 false，保留已准备的前缀。
  * @note 本函数不获取区块快照、不登记方块更新订阅，也不负责区块序列化和网络发送。
  */
 bool PlaySession::AdvanceChunkLoads() {
-    auto& Batch = *m_ChunkBatch;  // 当前区块批次发送的进度
+    auto& Batch = *m_ChunkBatch;
+    if (Batch.RetryAt == std::nullopt || Clock::now() >= *Batch.RetryAt) {
+        Batch.RetryAt.reset();
 
-    // 未到下一次执行时间返回false
-    if (Batch.NextStep != Clock::time_point::max() && Clock::now() < Batch.NextStep) { return false; }
-    Batch.NextStep = Clock::time_point::min();
-
-    while (Batch.Loaded < Batch.Chunks.size()) {
-        while (Batch.Loading.size() < MaxPrefetch && Batch.Loaded + Batch.Loading.size() < Batch.Chunks.size()) {
-            auto Ready = m_World.RequestChunk(Batch.Chunks[Batch.Loaded + Batch.Loading.size()], m_Wakeup);
+        // 提交任务时，始终按照坐标数组的顺序提交
+        auto Index = Batch.Frames.size() + Batch.Loading.size();
+        while (Batch.Loading.size() < MaxPrefetch && Index < Batch.Chunks.size()) {
+            auto Ready = m_World.RequestChunk(Batch.Chunks[Index], m_Wakeup);
             if (!Ready.valid()) {
-                Batch.NextStep = Clock::now() + QueueRetryDelay;
-                return false;
+                Batch.RetryAt = Clock::now() + QueueRetryDelay;
+                break;
             }
             Batch.Loading.push_back(std::move(Ready));
+            ++Index;
         }
-
-        // 非阻塞检查队首任务是否完成
-        auto& Next = Batch.Loading.front();
-        if (Next.wait_for(Clock::duration::zero()) != std::future_status::ready) {
-            // 任务尚未完成，处理其它事情
-            Batch.NextStep = Clock::time_point::max();
-            return false;
-        }
-        Next.get();
-        Batch.Loading.pop_front();
-        ++Batch.Loaded;
     }
+
+    // 非阻塞检查队首任务是否完成
+    if (Batch.Loading.empty() || Batch.Loading.front().wait_for(Clock::duration::zero()) != std::future_status::ready) {
+        // 任务尚未完成，处理其它事情
+        Batch.NextStep = Batch.RetryAt.value_or(Clock::time_point::max());
+        return false;
+    }
+
+    Batch.Loading.front().get();
+    Batch.Loading.pop_front();
+    Batch.NextStep = Clock::time_point::min();
     return true;
 }
 
 // 从当前区块批次 `m_ChunkBatch` 拿出一批区块坐标，经过预处理后压入 `m_ChunkBatch.Frame`。
 // 如果准备完毕，则调用 `QueuePreparedBatch()` 将区块压入待发送队列
 bool PlaySession::PrepareChunkBatchSlice() {
-    if (!AdvanceChunkLoads()) { return true; }
     auto&      Batch = *m_ChunkBatch;
     const auto End   = std::min(Batch.Frames.size() + ChunksPerLoop, Batch.Chunks.size());
     while (Batch.Frames.size() < End) {
-        // 共享只读快照，释放世界锁后再查帧缓存或序列化。
+        if (!AdvanceChunkLoads()) { return true; }
+
+        // 流水线发送队首区块
         const auto Snapshot = m_World.TryGetChunkSnapshot(Batch.Chunks[Batch.Frames.size()], m_BlockUpdates.get());
         if (!Snapshot) {
             // 慢批次的早期区块可能已被回收，此时还未放入发送队列，可以安全重试。
@@ -289,6 +290,7 @@ bool PlaySession::PrepareChunkBatchSlice() {
 
 bool PlaySession::QueuePreparedBatch() {
     auto& Batch = *m_ChunkBatch;
+    Batch.Loading.clear();
     Batch.Chunks.resize(Batch.Frames.size());
     if (!m_ChunkOutbox.Enqueue(Protocol774::BuildChunkBatchStartPayload())) { return false; }
     for (auto& Frame : Batch.Frames) {
@@ -304,6 +306,11 @@ bool PlaySession::QueuePreparedBatch() {
         return false;
     }
     m_View.BeginBatch(Batch.Chunks, Batch.StartedAt);
+
+    // 在新的区块上发送积压的方块修改操作
+    for (const auto Position : Batch.DeferredUpdates) {
+        if (!QueueBlockUpdate(Position)) { return false; }
+    }
     return true;
 }
 
@@ -429,19 +436,31 @@ bool PlaySession::HasSentBlockChunk(BlockPosition a_Position) const {
     return std::ranges::find(Unwritten, Chunk) == Unwritten.end();
 }
 
+bool PlaySession::QueueBlockUpdate(BlockPosition a_Position) {
+    // 只缓存坐标，发送时读取最新值，避免延迟通知覆盖后续操作。
+    const auto State = m_World.GetBlock(a_Position.X, a_Position.Y, a_Position.Z);
+    return !State || m_Outbox.Enqueue(Protocol774::BuildBlockUpdatePayload(a_Position, *State));
+}
+
 bool PlaySession::SendPendingBlockUpdates() {
-    if (m_ChunkBatch != std::nullopt && !m_ChunkBatch->Frames.empty()) { return true; }
     std::vector<BlockUpdateSubscription::Update> Updates;  // 待发送的区块位置和方块坐标
     if (!m_BlockUpdates->TakePending(Updates)) { return false; }
 
     for (const auto& Update : Updates) {
-        if (!m_View.HasSentChunk(Update.Chunk)) { continue; }
+        if (m_View.HasSentChunk(Update.Chunk)) {
+            // 发生在可见区块内的修改立即发送
+            if (!QueueBlockUpdate(Update.Position)) { return false; }
+        } else if (m_ChunkBatch != std::nullopt && !m_ChunkBatch->Frames.empty()) {
+            // 方块修改的位置在已经完成封帧但还没有发送给客户端的区块上
+            // 此时为了保证同步性，需要等待发送的区块加载完成才发送修改
 
-        // 发送世界当前的值，避免延迟处理的通知覆盖后续操作已回复的状态。
+            auto& Batch = *m_ChunkBatch;
+            if (!Batch.DeferredPositions.insert(Update.Position).second) { continue; }  // 同一个位置只记录一次更新
+            if (Batch.DeferredUpdates.size() == BlockUpdateSubscription::MaxPendingUpdates) { return false; }
 
-        const auto Position = Update.Position;  // 方块坐标
-        const auto State    = m_World.GetBlock(Position.X, Position.Y, Position.Z);
-        if (State && !m_Outbox.Enqueue(Protocol774::BuildBlockUpdatePayload(Position, *State))) { return false; }
+            // 暂存修改，在发送区块 QueuePreparedBatch() 时，再一并发送修改
+            Batch.DeferredUpdates.push_back(Update.Position);
+        }
     }
     return true;
 }

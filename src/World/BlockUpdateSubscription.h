@@ -4,6 +4,7 @@
 #include "ChunkCoordinates.h"
 
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <span>
 #include <unordered_set>
@@ -18,6 +19,8 @@ class BlockUpdateDispatcher;
  * */
 class BlockUpdateSubscription {
    public:
+    static constexpr std::size_t MaxPendingUpdates = 4096;
+
     /**
      * @brief 表示某个区块内的某个方块状态需要更新，比如挖掘和放置方块
      * @param Position 方块坐标

@@ -40,7 +40,6 @@ void BlockUpdateSubscription::ForgetChunks(std::span<const ChunkCoordinates> a_C
 }
 
 std::shared_ptr<BlockUpdateSubscription::Wakeup> BlockUpdateSubscription::Inbox::Enqueue(Update a_Update) {
-    constexpr std::size_t MaxPendingUpdates = 4096;
     if (m_Pending.size() == MaxPendingUpdates) {
         if (!m_PendingPositions.contains(a_Update.Position)) { m_Overflowed = true; }
         return nullptr;

@@ -15,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 class World;
@@ -46,18 +47,22 @@ class PlaySession {
     /**
      * @brief 预处理缓冲，记录当前区块批次的准备和发送进度。
      *
-     * 每轮只准备一部分区块。准备期间，从 `Chunks` 取出坐区块标获取数据，处理后再压入 `Frame`。
+     * Frames 是已经封帧的连续前缀，Loading 对应紧随其后的预取窗口。
      * 本批准备结束后，依次将开始帧、区块帧和结束帧入队，并清空 `Frames`。
      */
     struct PendingChunkBatch {
-        std::chrono::steady_clock::time_point  StartedAt;          // 开始准备本批区块的时刻
-        std::vector<ChunkCoordinates>          Chunks;             // 按发送顺序排列的候选坐标，入队时只保留已准备的部分
-        std::vector<std::vector<std::uint8_t>> Frames;             // 已封装、尚未移入出站队列的区块帧
-        std::size_t                            PreparedBytes = 0;  // 本批已准备的区块帧总字节数，不含批次开始帧和结束帧
-        std::size_t                            Written       = 0;  // 已经完整写入 socket 的区块数
-        std::size_t                            Loaded        = 0;  // 按发送次序确认就绪的前缀
-        std::deque<std::shared_future<void>>   Loading;            // 存储异步区块加载消息队列
-        std::chrono::steady_clock::time_point  NextStep = std::chrono::steady_clock::time_point::min();
+        std::chrono::steady_clock::time_point                StartedAt;          // 开始准备本批区块的时刻
+        std::vector<ChunkCoordinates>                        Chunks;             // 按发送顺序排列的候选坐标，入队时只保留已准备的部分
+        std::vector<std::vector<std::uint8_t>>               Frames;             // 已封装、尚未移入出站队列的区块帧
+        std::size_t                                          PreparedBytes = 0;  // 本批已准备的区块帧总字节数，不含批次开始帧和结束帧
+        std::size_t                                          Written       = 0;  // 已经完整写入 socket 的区块数
+        std::deque<std::shared_future<void>>                 Loading;            // 已经提交，但尚未领取结果的区块加载请求
+        std::optional<std::chrono::steady_clock::time_point> RetryAt;            // 记录线程池拒绝任务后，下一次允许重新提交任务的时间
+        std::chrono::steady_clock::time_point                NextStep = std::chrono::steady_clock::time_point::min();
+
+        // 已订阅但尚未发出的区块：合并封帧后的改动，保留首次变更顺序。取消批次时一起丢弃。
+        std::vector<BlockPosition>                           DeferredUpdates;    // 待更新的方块坐标，按首次更新顺序排列
+        std::unordered_set<BlockPosition, BlockPositionHash> DeferredPositions;  // 判断方块坐标是否已经登记，防止重复添加
     };
 
     bool SendPlayInitialization();
@@ -96,6 +101,7 @@ class PlaySession {
     bool PrepareChunkBatchSlice();
     bool QueuePreparedBatch();
     bool FlushPlayOutput();
+    bool QueueBlockUpdate(BlockPosition a_Position);
 
     /**
      * @brief  从订阅者`m_BlockUpdates` 的待更新方块事件的缓冲 `.m_Pending` 中取出待发送的事件，然后向客户端发送更新后的方块
